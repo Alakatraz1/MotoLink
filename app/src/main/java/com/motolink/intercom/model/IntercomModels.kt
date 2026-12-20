@@ -27,5 +27,6 @@ data class IntercomUiState(
     val audioRoute: AudioRouteInfo = AudioRouteInfo("Phone Speaker", isBluetooth = false),
     val isMuted: Boolean = false,
     val voxLevel: Int = 5,
+    val isEncrypted: Boolean = false,
     val isBatteryOptimizationIgnored: Boolean = false
 )

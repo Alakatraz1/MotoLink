@@ -7,11 +7,16 @@
 
 #include <netinet/in.h>
 
+#include "CryptoSession.h"
+#include "Protocol.h"
+
 namespace motolink {
 
 /**
  * Minimal POSIX UDP socket transport with zero heap allocations on TX/RX.
- * Sends 60 ms Opus audio packets with a 7-byte header and 4-byte keepalives when idle.
+ * - Uses eventfd so pollReceive(-1, ...) sleeps with zero periodic wakeups until
+ *   a packet arrives or signalStop() is called.
+ * - Optionally encrypts/authenticates all packets with X25519 + XChaCha20-Poly1305.
  */
 class UdpTransport {
 public:
@@ -22,16 +27,23 @@ public:
     UdpTransport& operator=(const UdpTransport&) = delete;
 
     bool open(const std::string& peerIp, uint16_t port);
+    /** Wakes any thread blocked in pollReceive(-1, ...) without closing fds yet. */
+    void signalStop() noexcept;
     void close() noexcept;
 
+    bool enableEncryption(const uint8_t localSecret[kCryptoKeyBytes],
+                          const uint8_t localPublic[kCryptoKeyBytes],
+                          const uint8_t peerPublic[kCryptoKeyBytes]) noexcept;
+
+    bool isEncrypted() const noexcept { return encrypted_.load(std::memory_order_acquire); }
     bool isOpen() const noexcept { return sockFd_.load(std::memory_order_acquire) >= 0; }
 
     bool sendAudio(uint16_t seq, uint32_t timestamp, const uint8_t* payload, size_t len) noexcept;
     bool sendKeepalive(uint16_t seq) noexcept;
 
     /**
-     * Blocks up to timeoutMs waiting for a UDP packet via poll().
-     * Returns true when a valid MotoLink packet (AUDIO or KEEPALIVE) was received.
+     * Blocks up to timeoutMs (or indefinitely if timeoutMs < 0) waiting for a UDP packet
+     * or a stop signal via eventfd. Returns true for a valid AUDIO or KEEPALIVE packet.
      */
     bool pollReceive(int timeoutMs,
                      uint8_t* outType,
@@ -43,6 +55,10 @@ public:
 
 private:
     std::atomic<int> sockFd_{-1};
+    std::atomic<int> wakeFd_{-1};
+    std::atomic<bool> stopping_{false};
+    std::atomic<bool> encrypted_{false};
+    CryptoSession crypto_;
     sockaddr_in peerAddr_{};
 };
 

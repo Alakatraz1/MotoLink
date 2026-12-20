@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -22,21 +23,36 @@ namespace motolink {
  * Full-duplex ultra-low-battery native audio engine.
  * - Oboe AAudio streams (PowerSaving mode, Shared, VoiceCommunication preset).
  * - Lock-free SPSC ring buffers isolate audio callbacks from codec & network threads.
- * - Silence suppression stops UDP TX completely when nobody speaks (4-byte keepalive every 2.5s).
+ * - eventfd-backed RX poll(-1) sleeps with zero idle wakeups.
+ * - True hardware mute stops capture stream while keeping playback/BT SCO continuously alive.
+ * - Idle output stream pause is applied ONLY on non-Bluetooth routes so BT headsets never
+ *   disconnect/reconnect or beep during quiet highway stretches.
+ * - Optional X25519 + XChaCha20-Poly1305 E2EE in UdpTransport.
  */
 class AudioEngine {
 public:
+    using SessionReopenedCallback = std::function<void(int32_t)>;
+
     AudioEngine();
     ~AudioEngine();
 
     AudioEngine(const AudioEngine&) = delete;
     AudioEngine& operator=(const AudioEngine&) = delete;
 
-    bool start(const std::string& peerIp, uint16_t port, float vadThreshold);
+    void setSessionReopenedCallback(SessionReopenedCallback cb);
+
+    bool start(const std::string& peerIp,
+               uint16_t port,
+               float vadThreshold,
+               const uint8_t* localSecret = nullptr,
+               const uint8_t* localPublic = nullptr,
+               const uint8_t* peerPublic = nullptr,
+               bool isBluetoothRoute = false);
     void stop();
 
     void setMuted(bool muted) noexcept;
     void setVadThreshold(float threshold) noexcept;
+    void setBluetoothRoute(bool isBluetooth) noexcept;
 
     /**
      * Reopens Oboe input/output streams after Bluetooth route changes without dropping UDP.
@@ -99,6 +115,9 @@ private:
     std::mutex jitterMutex_;
     JitterBuffer jitterBuffer_;
 
+    std::mutex callbackMutex_;
+    SessionReopenedCallback sessionReopenedCallback_;
+
     std::mutex streamMutex_;
     std::shared_ptr<oboe::AudioStream> inputStream_;
     std::shared_ptr<oboe::AudioStream> outputStream_;
@@ -108,6 +127,9 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> muted_{false};
+    std::atomic<bool> muteChanged_{false};
+    std::atomic<bool> isBluetoothRoute_{false};
+    std::atomic<bool> outputWakeRequested_{false};
     std::atomic<bool> needsStreamRestart_{false};
     std::atomic<int32_t> inputSessionId_{0};
 

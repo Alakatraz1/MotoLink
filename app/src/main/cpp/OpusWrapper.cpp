@@ -26,7 +26,7 @@ bool OpusWrapper::init(int sampleRate, int channels, int bitrate) {
     opus_encoder_ctl(encoder_, OPUS_SET_INBAND_FEC(0));
     opus_encoder_ctl(encoder_, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
     opus_encoder_ctl(encoder_, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_WIDEBAND));
-    opus_encoder_ctl(encoder_, OPUS_SET_COMPLEXITY(5));
+    opus_encoder_ctl(encoder_, OPUS_SET_COMPLEXITY(3));
     opus_encoder_ctl(encoder_, OPUS_SET_VBR(1));
 
     decoder_ = opus_decoder_create(sampleRate, channels, &err);

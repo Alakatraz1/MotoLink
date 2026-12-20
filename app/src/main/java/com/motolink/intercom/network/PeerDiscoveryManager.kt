@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.motolink.intercom.audio.NativeAudioBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -58,7 +59,12 @@ class PeerDiscoveryManager(
     private val context: Context,
     private val scope: CoroutineScope,
     private val onStatus: (String) -> Unit,
-    private val onPeerFound: (peerIp: String) -> Unit,
+    private val onPeerFound: (
+        peerIp: String,
+        localSecretKey: ByteArray,
+        localPublicKey: ByteArray,
+        peerPublicKey: ByteArray
+    ) -> Unit,
     private val onError: (String) -> Unit
 ) {
     private val appContext = context.applicationContext
@@ -87,6 +93,13 @@ class PeerDiscoveryManager(
     private var discoveryJob: Job? = null
     @Volatile
     private var discoverySocket: DatagramSocket? = null
+
+    @Volatile
+    private var localSecretKey: ByteArray? = null
+    @Volatile
+    private var localPublicKey: ByteArray? = null
+    @Volatile
+    private var localPublicHex: String = ""
 
     private val p2pReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -124,6 +137,7 @@ class PeerDiscoveryManager(
         stop()
         val gen = sessionGen.get()
         if (!ensureWifiReady(gen)) return
+        if (!initEphemeralKeys(gen)) return
 
         val mgr = wifiP2pManager ?: run {
             postError(gen, "Wi-Fi Direct not supported. Use Hotspot LAN mode.")
@@ -173,6 +187,7 @@ class PeerDiscoveryManager(
         stop()
         val gen = sessionGen.get()
         if (!ensureWifiReady(gen)) return
+        if (!initEphemeralKeys(gen)) return
 
         val mgr = wifiP2pManager ?: run {
             postError(gen, "Wi-Fi Direct not supported. Use Hotspot LAN mode.")
@@ -256,11 +271,12 @@ class PeerDiscoveryManager(
         stop()
         val gen = sessionGen.get()
         peerFoundEmitted = false
+        if (!initEphemeralKeys(gen)) return
         postStatus(gen, "Scanning hotspot / LAN for MotoLink peer…")
 
         val nodeId = UUID.randomUUID().toString().take(8)
-        val helloBytes = "$LAN_HELLO_PREFIX$nodeId".toByteArray(Charsets.UTF_8)
-        val ackBytes = "$LAN_ACK_PREFIX$nodeId".toByteArray(Charsets.UTF_8)
+        val helloBytes = "$LAN_HELLO_PREFIX$nodeId:$localPublicHex".toByteArray(Charsets.UTF_8)
+        val ackBytes = "$LAN_ACK_PREFIX$nodeId:$localPublicHex".toByteArray(Charsets.UTF_8)
 
         discoveryJob = scope.launch(Dispatchers.IO) {
             var socket: DatagramSocket? = null
@@ -271,7 +287,7 @@ class PeerDiscoveryManager(
                     return@launch
                 }
                 discoverySocket = socket
-                val buf = ByteArray(128)
+                val buf = ByteArray(256)
                 var lastBroadcastMs = 0L
 
                 while (isActive && gen == sessionGen.get() && !peerFoundEmitted) {
@@ -290,8 +306,16 @@ class PeerDiscoveryManager(
                         val isAck = msg.startsWith(LAN_ACK_PREFIX)
                         if (!isHello && !isAck) continue
 
-                        val remoteId = msg.substringAfter(":")
+                        val rest = if (isHello) {
+                            msg.removePrefix(LAN_HELLO_PREFIX)
+                        } else {
+                            msg.removePrefix(LAN_ACK_PREFIX)
+                        }
+                        val parts = rest.split(":", limit = 2)
+                        if (parts.size != 2) continue
+                        val remoteId = parts[0]
                         if (remoteId.isBlank() || remoteId == nodeId) continue
+                        val peerPub = decodeHexKey(parts[1]) ?: continue
 
                         val peerAddr = packet.address
                         val peerIp = peerAddr.hostAddress ?: continue
@@ -305,7 +329,7 @@ class PeerDiscoveryManager(
                                 )
                             }
                         }
-                        postPeerFound(gen, peerIp)
+                        postPeerFound(gen, peerIp, peerPub)
                         return@launch
                     } catch (_: SocketTimeoutException) {
                         // Next loop iteration sends another broadcast
@@ -368,6 +392,7 @@ class PeerDiscoveryManager(
         handshakeStarted = false
         peerFoundEmitted = false
         currentPeerInfoIp = null
+        clearEphemeralKeys()
     }
 
     private fun ensureWifiReady(gen: Long): Boolean {
@@ -590,8 +615,8 @@ class PeerDiscoveryManager(
                     return@launch
                 }
                 discoverySocket = socket
-                val buf = ByteArray(128)
-                val ackBytes = P2P_ACK.toByteArray(Charsets.UTF_8)
+                val buf = ByteArray(256)
+                val ackBytes = "$P2P_ACK_PREFIX$localPublicHex".toByteArray(Charsets.UTF_8)
 
                 var ackUntilMs = 0L
                 while (isActive && gen == sessionGen.get()) {
@@ -603,7 +628,8 @@ class PeerDiscoveryManager(
                         val packet = DatagramPacket(buf, buf.size)
                         socket.receive(packet)
                         val msg = String(packet.data, 0, packet.length, Charsets.UTF_8).trim()
-                        if (msg == P2P_HELLO) {
+                        if (msg.startsWith(P2P_HELLO_PREFIX)) {
+                            val peerPub = decodeHexKey(msg.removePrefix(P2P_HELLO_PREFIX)) ?: continue
                             val peerAddr = packet.address
                             val peerIp = peerAddr.hostAddress ?: continue
                             repeat(3) {
@@ -615,7 +641,7 @@ class PeerDiscoveryManager(
                             }
                             if (!peerFoundEmitted) {
                                 ackUntilMs = System.currentTimeMillis() + 1500L
-                                postPeerFound(gen, peerIp)
+                                postPeerFound(gen, peerIp, peerPub)
                             }
                         }
                     } catch (_: SocketTimeoutException) {
@@ -650,8 +676,8 @@ class PeerDiscoveryManager(
                 }
                 discoverySocket = socket
                 val goAddr = InetAddress.getByName(groupOwnerIp)
-                val helloBytes = P2P_HELLO.toByteArray(Charsets.UTF_8)
-                val buf = ByteArray(128)
+                val helloBytes = "$P2P_HELLO_PREFIX$localPublicHex".toByteArray(Charsets.UTF_8)
+                val buf = ByteArray(256)
 
                 while (isActive && gen == sessionGen.get() && !peerFoundEmitted) {
                     try {
@@ -661,8 +687,9 @@ class PeerDiscoveryManager(
                         val packet = DatagramPacket(buf, buf.size)
                         socket.receive(packet)
                         val msg = String(packet.data, 0, packet.length, Charsets.UTF_8).trim()
-                        if (msg == P2P_ACK) {
-                            postPeerFound(gen, groupOwnerIp)
+                        if (msg.startsWith(P2P_ACK_PREFIX)) {
+                            val peerPub = decodeHexKey(msg.removePrefix(P2P_ACK_PREFIX)) ?: continue
+                            postPeerFound(gen, groupOwnerIp, peerPub)
                             return@launch
                         }
                     } catch (_: SocketTimeoutException) {
@@ -768,15 +795,70 @@ class PeerDiscoveryManager(
         }
     }
 
-    private fun postPeerFound(gen: Long, peerIp: String) {
+    private fun postPeerFound(gen: Long, peerIp: String, peerPublicKey: ByteArray) {
         if (gen != sessionGen.get() || peerFoundEmitted) return
+        val secretCopy = localSecretKey?.copyOf() ?: run {
+            postError(gen, "Failed to read E2EE session key")
+            return
+        }
+        val publicCopy = localPublicKey?.copyOf() ?: run {
+            secretCopy.fill(0)
+            postError(gen, "Failed to read E2EE public key")
+            return
+        }
         peerFoundEmitted = true
-        Log.i(TAG, "Peer discovered: $peerIp")
+        localSecretKey?.fill(0)
+        localSecretKey = null
+        Log.i(TAG, "Peer discovered with E2EE key: $peerIp")
         scope.launch(Dispatchers.Main.immediate) {
             if (gen == sessionGen.get()) {
-                onPeerFound(peerIp)
+                onPeerFound(peerIp, secretCopy, publicCopy, peerPublicKey)
+            } else {
+                secretCopy.fill(0)
             }
         }
+    }
+
+    private fun initEphemeralKeys(gen: Long): Boolean {
+        val pair = NativeAudioBridge.generateKeyPair()
+        if (pair == null || pair.first.size != KEY_BYTES || pair.second.size != KEY_BYTES) {
+            postError(gen, "Failed to generate E2EE session key")
+            return false
+        }
+        clearEphemeralKeys()
+        localSecretKey = pair.first
+        localPublicKey = pair.second
+        localPublicHex = encodeHexKey(pair.second)
+        return true
+    }
+
+    private fun clearEphemeralKeys() {
+        localSecretKey?.fill(0)
+        localSecretKey = null
+        localPublicKey = null
+        localPublicHex = ""
+    }
+
+    private fun encodeHexKey(bytes: ByteArray): String {
+        val hex = CharArray(bytes.size * 2)
+        val digits = "0123456789abcdef"
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            hex[i * 2] = digits[v ushr 4]
+            hex[i * 2 + 1] = digits[v and 0x0F]
+        }
+        return String(hex)
+    }
+
+    private fun decodeHexKey(hex: String): ByteArray? {
+        if (hex.length != KEY_BYTES * 2) return null
+        val out = ByteArray(KEY_BYTES)
+        for (i in 0 until KEY_BYTES) {
+            val hi = hex[i * 2].digitToIntOrNull(16) ?: return null
+            val lo = hex[i * 2 + 1].digitToIntOrNull(16) ?: return null
+            out[i] = ((hi shl 4) or lo).toByte()
+        }
+        return out
     }
 
     @SuppressLint("MissingPermission")
@@ -907,11 +989,12 @@ class PeerDiscoveryManager(
         const val AUDIO_PORT = 45679
 
         private const val ACTION_OK = -1
+        private const val KEY_BYTES = 32
         private const val P2P_GROUP_NAME = "DIRECT-ML-MotoLink"
         private const val P2P_PASSPHRASE = "MotoLink5GHz"
-        private const val P2P_HELLO = "MLNK_HELLO"
-        private const val P2P_ACK = "MLNK_ACK"
-        private const val LAN_HELLO_PREFIX = "MLNK_LAN_HELLO:"
-        private const val LAN_ACK_PREFIX = "MLNK_LAN_ACK:"
+        private const val P2P_HELLO_PREFIX = "MLNK_HELLO2:"
+        private const val P2P_ACK_PREFIX = "MLNK_ACK2:"
+        private const val LAN_HELLO_PREFIX = "MLNK_LAN_HELLO2:"
+        private const val LAN_ACK_PREFIX = "MLNK_LAN_ACK2:"
     }
 }

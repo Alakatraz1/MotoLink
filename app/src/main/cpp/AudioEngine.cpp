@@ -10,6 +10,7 @@ namespace motolink {
 namespace {
 constexpr const char* kTag = "MotoLinkEngine";
 constexpr size_t kMaxPlaybackBacklogSamples = kFrameSamples * 4;  // 240 ms cap
+constexpr int kIdleOutputPauseFrames = 100;                       // ~6 seconds of silence
 }  // namespace
 
 oboe::DataCallbackResult AudioEngine::InputCallback::onAudioReady(
@@ -54,7 +55,18 @@ AudioEngine::~AudioEngine() {
     stop();
 }
 
-bool AudioEngine::start(const std::string& peerIp, uint16_t port, float vadThreshold) {
+void AudioEngine::setSessionReopenedCallback(SessionReopenedCallback cb) {
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    sessionReopenedCallback_ = std::move(cb);
+}
+
+bool AudioEngine::start(const std::string& peerIp,
+                        uint16_t port,
+                        float vadThreshold,
+                        const uint8_t* localSecret,
+                        const uint8_t* localPublic,
+                        const uint8_t* peerPublic,
+                        bool isBluetoothRoute) {
     stop();
 
     vad_.reset();
@@ -65,6 +77,10 @@ bool AudioEngine::start(const std::string& peerIp, uint16_t port, float vadThres
         std::lock_guard<std::mutex> lock(jitterMutex_);
         jitterBuffer_.reset();
     }
+
+    isBluetoothRoute_.store(isBluetoothRoute, std::memory_order_release);
+    muteChanged_.store(false, std::memory_order_release);
+    outputWakeRequested_.store(false, std::memory_order_release);
 
     if (!opus_.init(kSampleRate, kChannels, kOpusBitrate)) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "Failed to initialize Opus codec");
@@ -79,6 +95,15 @@ bool AudioEngine::start(const std::string& peerIp, uint16_t port, float vadThres
                             static_cast<unsigned>(port));
         opus_.release();
         return false;
+    }
+
+    if (localSecret != nullptr && localPublic != nullptr && peerPublic != nullptr) {
+        if (!transport_.enableEncryption(localSecret, localPublic, peerPublic)) {
+            __android_log_print(ANDROID_LOG_ERROR, kTag, "Failed to initialize E2EE session");
+            transport_.close();
+            opus_.release();
+            return false;
+        }
     }
 
     {
@@ -100,17 +125,20 @@ bool AudioEngine::start(const std::string& peerIp, uint16_t port, float vadThres
 
     __android_log_print(ANDROID_LOG_INFO,
                         kTag,
-                        "Engine started -> %s:%u (session=%d, vad=%.4f)",
+                        "Engine started -> %s:%u (session=%d, vad=%.4f, e2ee=%d, bt=%d)",
                         peerIp.c_str(),
                         static_cast<unsigned>(port),
                         inputSessionId_.load(std::memory_order_relaxed),
-                        vadThreshold);
+                        vadThreshold,
+                        transport_.isEncrypted() ? 1 : 0,
+                        isBluetoothRoute ? 1 : 0);
     return true;
 }
 
 void AudioEngine::stop() {
     const bool wasRunning = running_.exchange(false, std::memory_order_acq_rel);
-    transport_.close();
+    // Wake pollReceive(-1) cleanly BEFORE joining rxThread_ to avoid fd-reuse races.
+    transport_.signalStop();
 
     if (rxThread_.joinable()) {
         rxThread_.join();
@@ -118,6 +146,8 @@ void AudioEngine::stop() {
     if (codecThread_.joinable()) {
         codecThread_.join();
     }
+
+    transport_.close();
 
     {
         std::lock_guard<std::mutex> lock(streamMutex_);
@@ -129,6 +159,8 @@ void AudioEngine::stop() {
     playbackRing_.clear();
     inputSessionId_.store(0, std::memory_order_release);
     needsStreamRestart_.store(false, std::memory_order_release);
+    muteChanged_.store(false, std::memory_order_release);
+    outputWakeRequested_.store(false, std::memory_order_release);
 
     if (wasRunning) {
         __android_log_print(ANDROID_LOG_INFO, kTag, "Engine stopped cleanly");
@@ -136,11 +168,21 @@ void AudioEngine::stop() {
 }
 
 void AudioEngine::setMuted(bool muted) noexcept {
-    muted_.store(muted, std::memory_order_release);
+    const bool prev = muted_.exchange(muted, std::memory_order_acq_rel);
+    if (prev != muted) {
+        muteChanged_.store(true, std::memory_order_release);
+    }
 }
 
 void AudioEngine::setVadThreshold(float threshold) noexcept {
     vad_.setThreshold(threshold);
+}
+
+void AudioEngine::setBluetoothRoute(bool isBluetooth) noexcept {
+    isBluetoothRoute_.store(isBluetooth, std::memory_order_release);
+    if (isBluetooth) {
+        outputWakeRequested_.store(true, std::memory_order_release);
+    }
 }
 
 int32_t AudioEngine::restartStreams() {
@@ -156,6 +198,7 @@ int32_t AudioEngine::restartStreams() {
         return 0;
     }
     needsStreamRestart_.store(false, std::memory_order_release);
+    muteChanged_.store(false, std::memory_order_release);
     const int32_t sessionId = inputSessionId_.load(std::memory_order_acquire);
     __android_log_print(ANDROID_LOG_INFO, kTag, "Oboe streams reopened (session=%d)", sessionId);
     return sessionId;
@@ -241,13 +284,15 @@ bool AudioEngine::openStreamsLocked() {
         return false;
     }
 
-    inResult = inputStream_->requestStart();
-    if (inResult != oboe::Result::OK) {
-        __android_log_print(ANDROID_LOG_ERROR,
-                            kTag,
-                            "Input requestStart failed: %s",
-                            oboe::convertToText(inResult));
-        return false;
+    if (!muted_.load(std::memory_order_acquire)) {
+        inResult = inputStream_->requestStart();
+        if (inResult != oboe::Result::OK) {
+            __android_log_print(ANDROID_LOG_ERROR,
+                                kTag,
+                                "Input requestStart failed: %s",
+                                oboe::convertToText(inResult));
+            return false;
+        }
     }
 
     return true;
@@ -274,8 +319,9 @@ void AudioEngine::rxLoop() {
         uint32_t timestamp = 0;
         size_t payloadLen = 0;
 
+        // Zero-wakeup sleep: blocks indefinitely until a UDP packet or signalStop() arrives.
         if (!transport_.pollReceive(
-                150, &type, &seq, &timestamp, payload.data(), payload.size(), &payloadLen)) {
+                -1, &type, &seq, &timestamp, payload.data(), payload.size(), &payloadLen)) {
             continue;
         }
 
@@ -297,12 +343,67 @@ void AudioEngine::codecLoop() {
 
     uint16_t txSeq = 0;
     uint32_t txTimestamp = 0;
+    int silentPlaybackFrames = 0;
+    bool outputPaused = false;
     auto lastTxTime = clock::now();
     auto nextTick = clock::now() + std::chrono::milliseconds(kFrameMs);
 
+    auto resumeOutputIfPaused = [&]() {
+        if (!outputPaused) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(streamMutex_);
+        if (outputStream_) {
+            const oboe::Result res = outputStream_->requestStart();
+            if (res == oboe::Result::OK) {
+                outputPaused = false;
+            } else {
+                __android_log_print(ANDROID_LOG_WARN,
+                                    kTag,
+                                    "Output resume failed: %s",
+                                    oboe::convertToText(res));
+            }
+        }
+    };
+
     while (running_.load(std::memory_order_acquire)) {
         if (needsStreamRestart_.exchange(false, std::memory_order_acq_rel)) {
-            restartStreams();
+            const int32_t newSessionId = restartStreams();
+            outputPaused = false;
+            silentPlaybackFrames = 0;
+            if (newSessionId > 0) {
+                SessionReopenedCallback cb;
+                {
+                    std::lock_guard<std::mutex> lock(callbackMutex_);
+                    cb = sessionReopenedCallback_;
+                }
+                if (cb) {
+                    cb(newSessionId);
+                }
+            }
+        }
+
+        // True hardware mute: stop capture stream when muted so mic ADC & DSP sleep.
+        // Output stream stays untouched so rider keeps hearing pillion and BT SCO stays locked.
+        if (muteChanged_.exchange(false, std::memory_order_acq_rel)) {
+            const bool nowMuted = muted_.load(std::memory_order_acquire);
+            std::lock_guard<std::mutex> lock(streamMutex_);
+            if (inputStream_) {
+                if (nowMuted) {
+                    inputStream_->requestStop();
+                    captureRing_.clear();
+                    vad_.reset();
+                } else {
+                    captureRing_.clear();
+                    const oboe::Result res = inputStream_->requestStart();
+                    if (res != oboe::Result::OK) {
+                        __android_log_print(ANDROID_LOG_WARN,
+                                            kTag,
+                                            "Input unmute requestStart failed: %s",
+                                            oboe::convertToText(res));
+                    }
+                }
+            }
         }
 
         // --- TX Path: drain all complete 60 ms frames ---
@@ -331,7 +432,7 @@ void AudioEngine::codecLoop() {
             captureRing_.skip(captureRing_.availableRead() - kFrameSamples);
         }
 
-        // --- Keepalive: 4-byte UDP packet every 2500 ms when silent ---
+        // --- Keepalive every 2500 ms when silent ---
         const auto now = clock::now();
         const auto elapsedMs =
             std::chrono::duration_cast<std::chrono::milliseconds>(now - lastTxTime).count();
@@ -341,6 +442,14 @@ void AudioEngine::codecLoop() {
         }
 
         // --- RX Playback Path: 1 frame every 60 ms tick ---
+        const bool isBt = isBluetoothRoute_.load(std::memory_order_acquire);
+        if (outputWakeRequested_.exchange(false, std::memory_order_acq_rel) || isBt) {
+            if (outputPaused) {
+                resumeOutputIfPaused();
+                silentPlaybackFrames = 0;
+            }
+        }
+
         JitterBuffer::PopResult popResult;
         size_t rxLen = 0;
         {
@@ -349,6 +458,8 @@ void AudioEngine::codecLoop() {
         }
 
         if (popResult == JitterBuffer::PopResult::Packet && rxLen > 0) {
+            silentPlaybackFrames = 0;
+            resumeOutputIfPaused();
             const int decoded = opus_.decode(
                 rxPacket.data(), static_cast<int>(rxLen), rxPcm.data(),
                 static_cast<int>(kFrameSamples));
@@ -356,12 +467,32 @@ void AudioEngine::codecLoop() {
                 playbackRing_.write(rxPcm.data(), static_cast<size_t>(decoded));
             }
         } else if (popResult == JitterBuffer::PopResult::Plc) {
+            silentPlaybackFrames = 0;
+            resumeOutputIfPaused();
             const int decoded = opus_.decodePlc(rxPcm.data(), static_cast<int>(kFrameSamples));
             if (decoded > 0) {
                 playbackRing_.write(rxPcm.data(), static_cast<size_t>(decoded));
             }
+        } else {
+            // On PopResult::Silence: skip decode entirely.
+            // Pause output stream ONLY on non-Bluetooth routes so BT headsets stay continuously connected.
+            if (!isBt) {
+                ++silentPlaybackFrames;
+                if (silentPlaybackFrames >= kIdleOutputPauseFrames &&
+                    !outputPaused &&
+                    playbackRing_.availableRead() == 0) {
+                    std::lock_guard<std::mutex> lock(streamMutex_);
+                    if (outputStream_) {
+                        const oboe::Result res = outputStream_->requestPause();
+                        if (res == oboe::Result::OK) {
+                            outputPaused = true;
+                        }
+                    }
+                }
+            } else {
+                silentPlaybackFrames = 0;
+            }
         }
-        // On PopResult::Silence: skip decode entirely (zero CPU; output callback emits zeros).
 
         // Cap playback backlog to avoid accumulating drift latency
         if (playbackRing_.availableRead() > kMaxPlaybackBacklogSamples) {

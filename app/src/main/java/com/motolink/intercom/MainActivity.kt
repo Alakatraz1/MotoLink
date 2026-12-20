@@ -132,7 +132,7 @@ class MainActivity : AppCompatActivity() {
             ConnectionState.HOSTING -> "HOSTING"
             ConnectionState.DISCOVERING -> "SEARCHING"
             ConnectionState.CONNECTING -> "CONNECTING"
-            ConnectionState.CONNECTED -> "CONNECTED"
+            ConnectionState.CONNECTED -> if (state.isEncrypted) "CONNECTED • E2EE" else "CONNECTED"
             ConnectionState.ERROR -> "ERROR"
         }
         val stateColor = when (state.connectionState) {

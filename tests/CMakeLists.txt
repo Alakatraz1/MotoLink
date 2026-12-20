@@ -35,12 +35,22 @@ endif()
 
 set(CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../app/src/main/cpp")
 
+add_library(monocypher STATIC
+    ${CPP_DIR}/third_party/monocypher.c
+)
+target_include_directories(monocypher PUBLIC ${CPP_DIR}/third_party)
+target_compile_options(monocypher PRIVATE -O2)
+
+find_package(Threads REQUIRED)
+
 add_executable(motolink_unit_tests
     native_unit_test.cpp
+    ${CPP_DIR}/CryptoSession.cpp
+    ${CPP_DIR}/UdpTransport.cpp
     ${CPP_DIR}/VadProcessor.cpp
     ${CPP_DIR}/OpusWrapper.cpp
     ${CPP_DIR}/JitterBuffer.cpp
 )
 
 target_include_directories(motolink_unit_tests PRIVATE ${CPP_DIR})
-target_link_libraries(motolink_unit_tests PRIVATE opus m)
+target_link_libraries(motolink_unit_tests PRIVATE opus monocypher Threads::Threads m)

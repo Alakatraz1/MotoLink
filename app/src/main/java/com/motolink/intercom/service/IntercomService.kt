@@ -59,16 +59,32 @@ class IntercomService : Service() {
 
         audioRouter = BluetoothAudioRouter(this) { route, shouldRestartStreams ->
             _uiState.update { it.copy(audioRoute = route) }
+            if (isEngineActive) {
+                NativeAudioBridge.setBluetoothRoute(route.isBluetooth)
+            }
             if (shouldRestartStreams && isEngineActive) {
                 serviceScope.launch(Dispatchers.IO) {
                     val newSessionId = NativeAudioBridge.restartAudioStreams()
                     if (newSessionId > 0) {
-                        audioRouter.attachAudioEffects(newSessionId)
+                        serviceScope.launch(Dispatchers.Main.immediate) {
+                            if (isEngineActive) {
+                                audioRouter.attachAudioEffects(newSessionId)
+                            }
+                        }
                     }
                 }
             }
             if (foregroundStarted) {
                 notificationManager.notify(NOTIFICATION_ID, buildNotification())
+            }
+        }
+
+        NativeAudioBridge.onNativeSessionReopenedListener = { newSessionId ->
+            serviceScope.launch(Dispatchers.Main.immediate) {
+                if (isEngineActive && newSessionId > 0) {
+                    Log.i(TAG, "Re-attaching HW NS/AEC after Oboe stream recovery (session=$newSessionId)")
+                    audioRouter.attachAudioEffects(newSessionId)
+                }
             }
         }
 
@@ -81,8 +97,8 @@ class IntercomService : Service() {
                     notificationManager.notify(NOTIFICATION_ID, buildNotification())
                 }
             },
-            onPeerFound = { peerIp ->
-                startConnectedAudio(peerIp)
+            onPeerFound = { peerIp, localSecretKey, localPublicKey, peerPublicKey ->
+                startConnectedAudio(peerIp, localSecretKey, localPublicKey, peerPublicKey)
             },
             onError = { message ->
                 stopSession(
@@ -184,6 +200,7 @@ class IntercomService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        NativeAudioBridge.onNativeSessionReopenedListener = null
         stopSession(
             newState = ConnectionState.IDLE,
             message = "Ready to ride",
@@ -194,16 +211,23 @@ class IntercomService : Service() {
         super.onDestroy()
     }
 
-    private fun startConnectedAudio(peerIp: String) {
+    private fun startConnectedAudio(
+        peerIp: String,
+        localSecretKey: ByteArray,
+        localPublicKey: ByteArray,
+        peerPublicKey: ByteArray
+    ) {
         val currentState = _uiState.value.connectionState
         if (currentState == ConnectionState.CONNECTING || currentState == ConnectionState.CONNECTED) {
+            localSecretKey.fill(0)
             return
         }
         _uiState.update {
             it.copy(
                 connectionState = ConnectionState.CONNECTING,
                 peerIp = peerIp,
-                statusMessage = "Starting audio link ($peerIp)…"
+                isEncrypted = false,
+                statusMessage = "Starting encrypted audio link ($peerIp)…"
             )
         }
         if (foregroundStarted) {
@@ -215,11 +239,19 @@ class IntercomService : Service() {
 
         val threshold = NativeAudioBridge.voxLevelToThreshold(_uiState.value.voxLevel)
         serviceScope.launch(Dispatchers.IO) {
-            val started = NativeAudioBridge.startEngine(
-                peerIp = peerIp,
-                port = PeerDiscoveryManager.AUDIO_PORT,
-                vadThreshold = threshold
-            )
+            val started = try {
+                NativeAudioBridge.startEngine(
+                    peerIp = peerIp,
+                    port = PeerDiscoveryManager.AUDIO_PORT,
+                    vadThreshold = threshold,
+                    localSecretKey = localSecretKey,
+                    localPublicKey = localPublicKey,
+                    peerPublicKey = peerPublicKey,
+                    isBluetoothRoute = route.isBluetooth
+                )
+            } finally {
+                localSecretKey.fill(0)
+            }
             if (!started) {
                 audioRouter.stop()
                 stopSession(
@@ -235,7 +267,11 @@ class IntercomService : Service() {
 
             val sessionId = NativeAudioBridge.getInputSessionId()
             if (sessionId > 0) {
-                audioRouter.attachAudioEffects(sessionId)
+                serviceScope.launch(Dispatchers.Main.immediate) {
+                    if (isEngineActive) {
+                        audioRouter.attachAudioEffects(sessionId)
+                    }
+                }
             }
 
             acquireWakeLock()
@@ -244,7 +280,8 @@ class IntercomService : Service() {
                 it.copy(
                     connectionState = ConnectionState.CONNECTED,
                     peerIp = peerIp,
-                    statusMessage = "Connected • ${peerIp}"
+                    isEncrypted = true,
+                    statusMessage = "Connected • E2EE • $peerIp"
                 )
             }
             if (foregroundStarted) {
@@ -270,6 +307,7 @@ class IntercomService : Service() {
                 connectionState = newState,
                 peerIp = null,
                 isMuted = false,
+                isEncrypted = false,
                 audioRoute = route,
                 statusMessage = message,
                 isBatteryOptimizationIgnored =
@@ -415,8 +453,12 @@ class IntercomService : Service() {
         )
 
         val title = when (state.connectionState) {
-            ConnectionState.CONNECTED -> if (state.isMuted) "MotoLink • Connected (Muted)"
-            else "MotoLink • Connected"
+            ConnectionState.CONNECTED -> when {
+                state.isMuted && state.isEncrypted -> "MotoLink • Connected (E2EE, Muted)"
+                state.isMuted -> "MotoLink • Connected (Muted)"
+                state.isEncrypted -> "MotoLink • Connected (E2EE)"
+                else -> "MotoLink • Connected"
+            }
             ConnectionState.HOSTING -> "MotoLink • Hosting ride"
             ConnectionState.DISCOVERING -> "MotoLink • Searching for peer"
             ConnectionState.CONNECTING -> "MotoLink • Connecting"

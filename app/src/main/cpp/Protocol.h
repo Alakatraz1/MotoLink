@@ -14,11 +14,21 @@ inline constexpr size_t kMaxOpusBytes = 512;
 
 inline constexpr uint8_t kPacketAudio = 0x01;
 inline constexpr uint8_t kPacketKeepalive = 0x02;
+inline constexpr uint8_t kPacketAudioEncrypted = 0x11;
+inline constexpr uint8_t kPacketKeepaliveEncrypted = 0x12;
 
-inline constexpr size_t kAudioHeaderBytes = 7;     // [type:1][seq:2][timestamp:4]
-inline constexpr size_t kKeepaliveBytes = 4;       // [type:1][seq:2][0x00:1]
+inline constexpr size_t kCryptoKeyBytes = 32;
+inline constexpr size_t kCryptoMacBytes = 16;
+inline constexpr size_t kCryptoNonceBytes = 24;
+inline constexpr size_t kCryptoSaltBytes = 20;
+
+inline constexpr size_t kAudioHeaderBytes = 7;          // [type:1][seq:2][timestamp:4]
+inline constexpr size_t kKeepaliveBytes = 4;            // [type:1][seq:2][0x00:1]
+inline constexpr size_t kEncAudioHeaderBytes = 11;      // [type:1][seq:2][timestamp:4][counter:4]
+inline constexpr size_t kEncKeepaliveHeaderBytes = 7;   // [type:1][seq:2][counter:4]
+inline constexpr size_t kEncKeepaliveBytes = kEncKeepaliveHeaderBytes + kCryptoMacBytes;  // 23
 inline constexpr int64_t kKeepaliveIntervalMs = 2500;
-inline constexpr size_t kMaxPacketBytes = kAudioHeaderBytes + kMaxOpusBytes;
+inline constexpr size_t kMaxPacketBytes = kEncAudioHeaderBytes + kMaxOpusBytes + kCryptoMacBytes;
 
 inline void writeU16BE(uint8_t* dst, uint16_t value) {
     dst[0] = static_cast<uint8_t>((value >> 8) & 0xFFU);
@@ -56,6 +66,24 @@ inline size_t encodeKeepalivePacket(uint8_t* dst, uint16_t seq) {
     writeU16BE(dst + 1, seq);
     dst[3] = 0x00;
     return kKeepaliveBytes;
+}
+
+inline size_t encodeEncAudioHeader(uint8_t* dst,
+                                   uint16_t seq,
+                                   uint32_t timestamp,
+                                   uint32_t counter) {
+    dst[0] = kPacketAudioEncrypted;
+    writeU16BE(dst + 1, seq);
+    writeU32BE(dst + 3, timestamp);
+    writeU32BE(dst + 7, counter);
+    return kEncAudioHeaderBytes;
+}
+
+inline size_t encodeEncKeepaliveHeader(uint8_t* dst, uint16_t seq, uint32_t counter) {
+    dst[0] = kPacketKeepaliveEncrypted;
+    writeU16BE(dst + 1, seq);
+    writeU32BE(dst + 3, counter);
+    return kEncKeepaliveHeaderBytes;
 }
 
 }  // namespace motolink
