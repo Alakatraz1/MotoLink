@@ -12,8 +12,11 @@
 #include <vector>
 
 #include "CryptoSession.h"
+#include "GroupCrypto.h"
 #include "JitterBuffer.h"
 #include "LockFreeRingBuffer.h"
+#include "MeshRouter.h"
+#include "MultiSpeakerMixer.h"
 #include "OpusWrapper.h"
 #include "Protocol.h"
 #include "UdpTransport.h"
@@ -405,6 +408,259 @@ void testUdpTransportEncryptedAndEventFdWakeup() {
                 static_cast<long long>(wakeMs));
 }
 
+void testGroupCryptoMultiSenderAndMutableRelayHeader() {
+    uint8_t masterKey[motolink::kCryptoKeyBytes]{};
+    CHECK(motolink::GroupCrypto::randomBytes(masterKey, sizeof(masterKey)));
+
+    motolink::GroupCrypto n1, n2, n3, n4;
+    CHECK(n1.init(masterKey, 1));
+    CHECK(n2.init(masterKey, 2));
+    CHECK(n3.init(masterKey, 3));
+    CHECK(n4.init(masterKey, 4));
+
+    const uint8_t sample[] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60};
+    std::array<uint8_t, motolink::kMaxMeshPacketBytes> wire{};
+    const size_t len = n1.encryptMeshAudio(7, 9600, 5, sample, sizeof(sample),
+                                           wire.data(), wire.size());
+    CHECK(len == motolink::kMeshAudioHeaderBytes + sizeof(sample) + motolink::kCryptoMacBytes);
+
+    // Simulate relay modifying mutable TTL (5->3) and hopCount (0->2) WITHOUT re-encrypting
+    wire[motolink::kMeshAudioTtlOffset] = 3;
+    wire[motolink::kMeshAudioHopOffset] = 2;
+
+    uint8_t type = 0, hop = 0;
+    uint16_t origin = 0, seq = 0;
+    uint32_t ts = 0;
+    size_t outLen = 0;
+    std::array<uint8_t, motolink::kMaxOpusBytes> out{};
+    CHECK(n4.decryptMeshPacket(wire.data(), len, &type, &origin, &seq, &ts, &hop,
+                               out.data(), out.size(), &outLen));
+    CHECK(type == motolink::kPacketMeshAudio);
+    CHECK(origin == 1 && seq == 7 && ts == 9600 && hop == 2);
+    CHECK(outLen == sizeof(sample) && std::memcmp(out.data(), sample, sizeof(sample)) == 0);
+
+    // Replay must fail on n4
+    CHECK(!n4.decryptMeshPacket(wire.data(), len, &type, &origin, &seq, &ts, &hop,
+                                out.data(), out.size(), &outLen));
+
+    // Self-origin packet must fail on n1
+    CHECK(!n1.decryptMeshPacket(wire.data(), len, &type, &origin, &seq, &ts, &hop,
+                                out.data(), out.size(), &outLen));
+
+    // Mutating immutable header byte (originId) must fail MAC verification
+    auto tampered = wire;
+    tampered[2] ^= 0x01;
+    CHECK(!n2.decryptMeshPacket(tampered.data(), len, &type, &origin, &seq, &ts, &hop,
+                                out.data(), out.size(), &outLen));
+
+    // Control packet from n3 -> n1
+    const uint8_t ctrl[] = {0x02, 0x00, 0x03, 0x07, 0x01, 'H', 'i'};
+    const size_t cLen = n3.encryptMeshControl(99, 5, ctrl, sizeof(ctrl), wire.data(), wire.size());
+    CHECK(cLen > 0);
+    wire[motolink::kMeshShortTtlOffset] = 4;
+    wire[motolink::kMeshShortHopOffset] = 1;
+    CHECK(n1.decryptMeshPacket(wire.data(), cLen, &type, &origin, &seq, &ts, &hop,
+                               out.data(), out.size(), &outLen));
+    CHECK(type == motolink::kPacketMeshControl && origin == 3 && hop == 1);
+    CHECK(outLen == sizeof(ctrl) && std::memcmp(out.data(), ctrl, sizeof(ctrl)) == 0);
+
+    std::printf("[PASS] GroupCrypto multi-sender AEAD, mutable TTL/hop & replay rejection\n");
+}
+
+void testGroupCryptoSealOpenBoxAndBlake2b() {
+    uint8_t secH[motolink::kCryptoKeyBytes]{}, pubH[motolink::kCryptoKeyBytes]{};
+    uint8_t secJ[motolink::kCryptoKeyBytes]{}, pubJ[motolink::kCryptoKeyBytes]{};
+    uint8_t secE[motolink::kCryptoKeyBytes]{}, pubE[motolink::kCryptoKeyBytes]{};
+    uint8_t nonce[motolink::kCryptoNonceBytes]{};
+    CHECK(motolink::CryptoSession::generateKeyPair(secH, pubH));
+    CHECK(motolink::CryptoSession::generateKeyPair(secJ, pubJ));
+    CHECK(motolink::CryptoSession::generateKeyPair(secE, pubE));
+    CHECK(motolink::GroupCrypto::randomBytes(nonce, sizeof(nonce)));
+
+    const uint8_t grant[] = "GroupGrant-SecretKey-32B-Payload";
+    std::array<uint8_t, sizeof(grant) + motolink::kCryptoMacBytes> sealed{};
+    CHECK(motolink::GroupCrypto::sealBox(secH, pubJ, nonce, grant, sizeof(grant), sealed.data()));
+
+    std::array<uint8_t, sizeof(grant)> opened{};
+    CHECK(motolink::GroupCrypto::openBox(secJ, pubH, nonce, sealed.data(), sealed.size(),
+                                         opened.data()));
+    CHECK(std::memcmp(opened.data(), grant, sizeof(grant)) == 0);
+
+    // Wrong secret key must fail
+    CHECK(!motolink::GroupCrypto::openBox(secE, pubH, nonce, sealed.data(), sealed.size(),
+                                          opened.data()));
+
+    // BLAKE2b keyed determinism
+    const uint8_t k[] = "MLNK-PIN-4829";
+    const uint8_t m[] = "proof-message";
+    uint8_t h1[32]{}, h2[32]{}, h3[32]{};
+    motolink::GroupCrypto::blake2bKeyed(k, sizeof(k), m, sizeof(m), h1);
+    motolink::GroupCrypto::blake2bKeyed(k, sizeof(k), m, sizeof(m), h2);
+    const uint8_t kBad[] = "MLNK-PIN-9999";
+    motolink::GroupCrypto::blake2bKeyed(kBad, sizeof(kBad), m, sizeof(m), h3);
+    CHECK(std::memcmp(h1, h2, 32) == 0);
+    CHECK(std::memcmp(h1, h3, 32) != 0);
+
+    std::printf("[PASS] GroupCrypto sealBox/openBox X25519 grant & BLAKE2b PIN proof\n");
+}
+
+void testFourNodeMultiHopChainAndLoopDedup() {
+    uint8_t masterKey[motolink::kCryptoKeyBytes]{};
+    CHECK(motolink::GroupCrypto::randomBytes(masterKey, sizeof(masterKey)));
+
+    // Simulate 4-bike chain: R1 <-> R2 <-> R3 <-> R4 (plus cyclic R1<->R3 test)
+    struct NodeSim {
+        motolink::MeshRouter router;
+        std::vector<motolink::MeshRouter::DecodedPacket> received;
+        int forwards{0};
+    };
+    std::array<NodeSim, 4> nodes;
+    for (int i = 0; i < 4; ++i) {
+        CHECK(nodes[static_cast<size_t>(i)].router.init(
+            masterKey, static_cast<uint16_t>(i + 1), true, motolink::kDefaultGroupTtl));
+    }
+
+    struct QueuedFrame {
+        int dstIdx;
+        int32_t ingressLinkId;
+        std::vector<uint8_t> data;
+    };
+    std::vector<QueuedFrame> queue;
+
+    auto wireLink = [&](int aIdx, int bIdx, int32_t linkId) {
+        nodes[static_cast<size_t>(aIdx)].router.addRelayLink(linkId);
+        nodes[static_cast<size_t>(bIdx)].router.addRelayLink(linkId);
+    };
+    // Chain links: 1-2 (link 12), 2-3 (link 23), 3-4 (link 34)
+    wireLink(0, 1, 12);
+    wireLink(1, 2, 23);
+    wireLink(2, 3, 34);
+
+    auto targetForLink = [](int srcIdx, int32_t linkId) -> int {
+        if (linkId == 12) return (srcIdx == 0) ? 1 : 0;
+        if (linkId == 23) return (srcIdx == 1) ? 2 : 1;
+        if (linkId == 34) return (srcIdx == 2) ? 3 : 2;
+        if (linkId == 13) return (srcIdx == 0) ? 2 : 0;
+        return -1;
+    };
+
+    for (int i = 0; i < 4; ++i) {
+        nodes[static_cast<size_t>(i)].router.setSendCallbacks(
+            nullptr,
+            [&, i](int32_t linkId, const uint8_t* data, size_t len) {
+                const int dst = targetForLink(i, linkId);
+                if (dst >= 0) {
+                    nodes[static_cast<size_t>(i)].forwards++;
+                    queue.push_back({dst, linkId, std::vector<uint8_t>(data, data + len)});
+                }
+            });
+    }
+
+    auto pump = [&]() {
+        size_t idx = 0;
+        while (idx < queue.size()) {
+            CHECK(idx < 200);  // Loop safety guard
+            const auto item = queue[idx++];
+            motolink::MeshRouter::DecodedPacket dec{};
+            if (nodes[static_cast<size_t>(item.dstIdx)].router.processIncoming(
+                    motolink::MeshRouter::IngressKind::Relay, item.ingressLinkId, nullptr,
+                    item.data.data(), item.data.size(), &dec)) {
+                nodes[static_cast<size_t>(item.dstIdx)].received.push_back(dec);
+            }
+        }
+        queue.clear();
+    };
+
+    // R1 sends audio -> must arrive at R2 (hop=0), R3 (hop=1), R4 (hop=2)
+    const uint8_t voice1[] = {1, 2, 3, 4, 5};
+    CHECK(nodes[0].router.sendAudio(1, 960, voice1, sizeof(voice1)));
+    pump();
+    CHECK(nodes[1].received.size() == 1 && nodes[1].received[0].originNodeId == 1 &&
+          nodes[1].received[0].hopCount == 0);
+    CHECK(nodes[2].received.size() == 1 && nodes[2].received[0].originNodeId == 1 &&
+          nodes[2].received[0].hopCount == 1);
+    CHECK(nodes[3].received.size() == 1 && nodes[3].received[0].originNodeId == 1 &&
+          nodes[3].received[0].hopCount == 2);
+
+    // R4 sends audio back -> must arrive at R1 (hop=2)
+    const uint8_t voice4[] = {9, 8, 7, 6};
+    CHECK(nodes[3].router.sendAudio(2, 1920, voice4, sizeof(voice4)));
+    pump();
+    CHECK(nodes[0].received.size() == 1 && nodes[0].received[0].originNodeId == 4 &&
+          nodes[0].received[0].hopCount == 2);
+
+    // Add cyclic triangle link R1<->R3 (link 13): packet must be delivered once each, zero loops!
+    wireLink(0, 2, 13);
+    CHECK(nodes[0].router.sendAudio(3, 2880, voice1, sizeof(voice1)));
+    pump();
+    CHECK(nodes[1].received.size() == 3);
+    CHECK(nodes[2].received.size() == 3);
+    CHECK(nodes[3].received.size() == 2);
+
+    // Pillion mode (ttl=1) on node 1 must NOT relay past immediate neighbor
+    motolink::MeshRouter pillionA, pillionB;
+    CHECK(pillionA.init(masterKey, 10, false, motolink::kDefaultPillionTtl));
+    CHECK(pillionB.init(masterKey, 11, false, motolink::kDefaultPillionTtl));
+    pillionA.addRelayLink(99);
+    pillionB.addRelayLink(99);
+    int pillionFwd = 0;
+    std::vector<uint8_t> pillionWire;
+    pillionA.setSendCallbacks(nullptr, [&](int32_t, const uint8_t* d, size_t l) {
+        pillionWire.assign(d, d + l);
+    });
+    pillionB.setSendCallbacks(nullptr, [&](int32_t, const uint8_t*, size_t) { ++pillionFwd; });
+    CHECK(pillionA.sendAudio(1, 0, voice1, sizeof(voice1)));
+    motolink::MeshRouter::DecodedPacket pDec{};
+    CHECK(pillionB.processIncoming(motolink::MeshRouter::IngressKind::Relay, 99, nullptr,
+                                   pillionWire.data(), pillionWire.size(), &pDec));
+    CHECK(pillionFwd == 0);
+
+    std::printf("[PASS] 4-node multi-hop mesh chain (R1<->R2<->R3<->R4), cycle dedup & Pillion ttl=1\n");
+}
+
+void testMultiSpeakerMixerSaturatingAndReclaim() {
+    motolink::OpusWrapper enc1, enc2, enc3;
+    CHECK(enc1.init(motolink::kSampleRate, motolink::kChannels, motolink::kOpusBitrate));
+    CHECK(enc2.init(motolink::kSampleRate, motolink::kChannels, motolink::kOpusBitrate));
+    CHECK(enc3.init(motolink::kSampleRate, motolink::kChannels, motolink::kOpusBitrate));
+
+    motolink::MultiSpeakerMixer mixer;
+    CHECK(mixer.init(motolink::kSampleRate, motolink::kChannels));
+
+    std::array<int16_t, motolink::kFrameSamples> pcm1{}, pcm2{}, pcm3{}, mixed{};
+    std::array<uint8_t, motolink::kMaxOpusBytes> b1{}, b2{}, b3{};
+
+    // Push 3 loud simultaneous speakers (amplitude 0.6 each -> sum 1.8 would overflow without clamp)
+    for (int f = 0; f < 4; ++f) {
+        fillSine(pcm1.data(), pcm1.size(), 500.0, 0.6, static_cast<size_t>(f) * motolink::kFrameSamples);
+        fillSine(pcm2.data(), pcm2.size(), 900.0, 0.6, static_cast<size_t>(f) * motolink::kFrameSamples);
+        fillSine(pcm3.data(), pcm3.size(), 1400.0, 0.6, static_cast<size_t>(f) * motolink::kFrameSamples);
+
+        const int l1 = enc1.encode(pcm1.data(), static_cast<int>(pcm1.size()), b1.data(), static_cast<int>(b1.size()));
+        const int l2 = enc2.encode(pcm2.data(), static_cast<int>(pcm2.size()), b2.data(), static_cast<int>(b2.size()));
+        const int l3 = enc3.encode(pcm3.data(), static_cast<int>(pcm3.size()), b3.data(), static_cast<int>(b3.size()));
+        CHECK(l1 > 2 && l2 > 2 && l3 > 2);
+
+        mixer.pushPacket(1, static_cast<uint16_t>(f), b1.data(), static_cast<size_t>(l1));
+        mixer.pushPacket(2, static_cast<uint16_t>(f), b2.data(), static_cast<size_t>(l2));
+        mixer.pushPacket(3, static_cast<uint16_t>(f), b3.data(), static_cast<size_t>(l3));
+    }
+    CHECK(mixer.activeSpeakerCount() == 3);
+
+    CHECK(mixer.renderFrame(mixed.data()));
+    CHECK(computeRms(mixed.data(), mixed.size()) > 0.2);
+
+    // Drain remaining frames + silence ticks until idle slots reclaim cleanly
+    for (int t = 0; t < 65; ++t) {
+        mixer.renderFrame(mixed.data());
+    }
+    CHECK(mixer.activeSpeakerCount() == 0);
+    CHECK(!mixer.renderFrame(mixed.data()));
+
+    mixer.release();
+    std::printf("[PASS] MultiSpeakerMixer 3-talker Opus mix, clamp & idle slot reclamation\n");
+}
+
 }  // namespace
 
 int main() {
@@ -416,6 +672,10 @@ int main() {
     testCryptoKeyExchangeAndAead();
     testCryptoTamperAndReplayRejection();
     testUdpTransportEncryptedAndEventFdWakeup();
+    testGroupCryptoMultiSenderAndMutableRelayHeader();
+    testGroupCryptoSealOpenBoxAndBlake2b();
+    testFourNodeMultiHopChainAndLoopDedup();
+    testMultiSpeakerMixerSaturatingAndReclaim();
     std::printf("ALL MOTOLINK NATIVE TESTS PASSED\n");
     return 0;
 }

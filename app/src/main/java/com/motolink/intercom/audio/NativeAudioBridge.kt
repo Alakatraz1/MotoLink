@@ -4,13 +4,20 @@ import androidx.annotation.Keep
 import kotlin.math.pow
 
 /**
- * Thin JNI wrapper around the native C++20 MotoLink audio, E2EE & UDP engine.
+ * Thin JNI wrapper around the native C++20 MotoLink audio, Group E2EE, mesh router & UDP engine.
  * Zero Java/Kotlin allocations or callbacks occur in the real-time audio path.
  */
 object NativeAudioBridge {
 
     @Volatile
     var onNativeSessionReopenedListener: ((Int) -> Unit)? = null
+
+    @Volatile
+    var onNativeRelayTxListener: ((linkId: Int, data: ByteArray) -> Unit)? = null
+
+    @Volatile
+    var onNativeControlPacketListener: ((originNodeId: Int, hopCount: Int, data: ByteArray) -> Unit)? =
+        null
 
     init {
         System.loadLibrary("motolink_native")
@@ -25,7 +32,6 @@ object NativeAudioBridge {
      */
     fun voxLevelToThreshold(level: Int): Float {
         val clamped = level.coerceIn(1, 10)
-        // Exponential curve from ~0.008 (level 1) to ~0.105 (level 10)
         val t = (clamped - 1) / 9.0
         return (0.008 * 13.125.pow(t)).toFloat()
     }
@@ -43,21 +49,39 @@ object NativeAudioBridge {
         return secret to publicKey
     }
 
-    fun startEngine(
-        peerIp: String,
+    fun randomBytes(length: Int): ByteArray? = nativeRandomBytes(length)
+
+    fun blake2bKeyed(key: ByteArray, msg: ByteArray): ByteArray? = nativeBlake2bKeyed(key, msg)
+
+    fun sealBox(
+        localSecret: ByteArray,
+        peerPublic: ByteArray,
+        nonce: ByteArray,
+        plaintext: ByteArray
+    ): ByteArray? = nativeSealBox(localSecret, peerPublic, nonce, plaintext)
+
+    fun openBox(
+        localSecret: ByteArray,
+        peerPublic: ByteArray,
+        nonce: ByteArray,
+        cipherAndMac: ByteArray
+    ): ByteArray? = nativeOpenBox(localSecret, peerPublic, nonce, cipherAndMac)
+
+    fun startMeshEngine(
         port: Int,
         vadThreshold: Float,
-        localSecretKey: ByteArray,
-        localPublicKey: ByteArray,
-        peerPublicKey: ByteArray,
+        groupMasterKey: ByteArray,
+        localNodeId: Int,
+        relayEnabled: Boolean,
+        defaultTtl: Int,
         isBluetoothRoute: Boolean
-    ): Boolean = nativeStartEngine(
-        peerIp,
+    ): Boolean = nativeStartMeshEngine(
         port,
         vadThreshold,
-        localSecretKey,
-        localPublicKey,
-        peerPublicKey,
+        groupMasterKey,
+        localNodeId,
+        relayEnabled,
+        defaultTtl,
         isBluetoothRoute
     )
 
@@ -69,7 +93,21 @@ object NativeAudioBridge {
 
     fun setBluetoothRoute(isBluetooth: Boolean) = nativeSetBluetoothRoute(isBluetooth)
 
-    /** Reopens Oboe streams after BT route change without dropping UDP. Returns new session ID. */
+    fun addUdpPeer(peerIp: String, port: Int): Boolean = nativeAddUdpPeer(peerIp, port)
+
+    fun removeUdpPeer(peerIp: String) = nativeRemoveUdpPeer(peerIp)
+
+    fun clearUdpPeers() = nativeClearUdpPeers()
+
+    fun addRelayLink(linkId: Int): Boolean = nativeAddRelayLink(linkId)
+
+    fun removeRelayLink(linkId: Int) = nativeRemoveRelayLink(linkId)
+
+    fun injectRelayPacket(linkId: Int, data: ByteArray) = nativeInjectRelayPacket(linkId, data)
+
+    fun sendControlPacket(data: ByteArray): Boolean = nativeSendControlPacket(data)
+
+    /** Reopens Oboe streams after BT route change without dropping mesh links. Returns new session ID. */
     fun restartAudioStreams(): Int = nativeRestartAudioStreams()
 
     fun getInputSessionId(): Int = nativeGetInputSessionId()
@@ -85,20 +123,57 @@ object NativeAudioBridge {
         }
     }
 
+    /** Invoked by native C++ MeshRouter when a mesh frame must be sent over a BLE L2CAP relay link. */
+    @Keep
+    @JvmStatic
+    fun onNativeRelayTx(linkId: Int, data: ByteArray) {
+        if (linkId > 0) {
+            onNativeRelayTxListener?.invoke(linkId, data)
+        }
+    }
+
+    /** Invoked by native C++ rxLoop when an authenticated Group Control packet (0x23) arrives. */
+    @Keep
+    @JvmStatic
+    fun onNativeControlPacket(originNodeId: Int, hopCount: Int, data: ByteArray) {
+        onNativeControlPacketListener?.invoke(originNodeId, hopCount, data)
+    }
+
     private external fun nativeGenerateKeyPair(): ByteArray?
-    private external fun nativeStartEngine(
-        peerIp: String,
+    private external fun nativeRandomBytes(length: Int): ByteArray?
+    private external fun nativeBlake2bKeyed(key: ByteArray, msg: ByteArray): ByteArray?
+    private external fun nativeSealBox(
+        localSecret: ByteArray,
+        peerPublic: ByteArray,
+        nonce: ByteArray,
+        plaintext: ByteArray
+    ): ByteArray?
+    private external fun nativeOpenBox(
+        localSecret: ByteArray,
+        peerPublic: ByteArray,
+        nonce: ByteArray,
+        cipherAndMac: ByteArray
+    ): ByteArray?
+    private external fun nativeStartMeshEngine(
         port: Int,
         vadThreshold: Float,
-        localSecretKey: ByteArray?,
-        localPublicKey: ByteArray?,
-        peerPublicKey: ByteArray?,
+        groupMasterKey: ByteArray,
+        localNodeId: Int,
+        relayEnabled: Boolean,
+        defaultTtl: Int,
         isBluetoothRoute: Boolean
     ): Boolean
     private external fun nativeStopEngine()
     private external fun nativeSetMuted(muted: Boolean)
     private external fun nativeSetVadThreshold(threshold: Float)
     private external fun nativeSetBluetoothRoute(isBluetooth: Boolean)
+    private external fun nativeAddUdpPeer(peerIp: String, port: Int): Boolean
+    private external fun nativeRemoveUdpPeer(peerIp: String)
+    private external fun nativeClearUdpPeers()
+    private external fun nativeAddRelayLink(linkId: Int): Boolean
+    private external fun nativeRemoveRelayLink(linkId: Int)
+    private external fun nativeInjectRelayPacket(linkId: Int, data: ByteArray)
+    private external fun nativeSendControlPacket(data: ByteArray): Boolean
     private external fun nativeRestartAudioStreams(): Int
     private external fun nativeGetInputSessionId(): Int
     private external fun nativeIsRunning(): Boolean

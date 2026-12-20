@@ -41,6 +41,10 @@ find_package(oboe REQUIRED CONFIG)
 add_library(motolink_native SHARED
     jni_bridge.cpp
     CryptoSession.cpp
+    GroupCrypto.cpp
+    MultiSpeakerMixer.cpp
+    MeshRouter.cpp
+    MeshTransport.cpp
     VadProcessor.cpp
     OpusWrapper.cpp
     JitterBuffer.cpp

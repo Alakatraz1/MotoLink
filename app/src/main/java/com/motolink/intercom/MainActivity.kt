@@ -1,10 +1,19 @@
 package com.motolink.intercom
 
+import android.content.Context
+import android.os.Build
 import android.os.Bundle
+import android.text.InputFilter
+import android.text.InputType
+import android.view.Gravity
 import android.view.View
+import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.SeekBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -13,29 +22,34 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.motolink.intercom.databinding.ActivityMainBinding
 import com.motolink.intercom.model.ConnectionMode
 import com.motolink.intercom.model.ConnectionState
+import com.motolink.intercom.model.DiscoveredChannel
 import com.motolink.intercom.model.IntercomUiState
+import com.motolink.intercom.model.NodeRole
+import com.motolink.intercom.model.RideMode
 import com.motolink.intercom.service.IntercomService
 import com.motolink.intercom.util.BatteryOptimizationHelper
 import com.motolink.intercom.util.PermissionHelper
 import kotlinx.coroutines.launch
 
 /**
- * Single-screen, zero-GPU AMOLED black riding UI.
- * All audio/network/service logic lives inside [IntercomService] and native C++20.
+ * Single-screen, zero-GPU AMOLED black riding UI for MotoLink v2.0.
+ * Supports Pillion & Group Mesh modes, named channel discovery, and 4-digit PIN entry.
  */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
-    private var selectedMode = ConnectionMode.WIFI_DIRECT
-    private var pendingServiceAction: String? = null
+    private var selectedRideMode = RideMode.PILLION
+    private var selectedConnMode = ConnectionMode.WIFI_DIRECT
+    private var pendingAction: (() -> Unit)? = null
+    private var lastRenderedChannelsSignature: String = ""
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
-        val action = pendingServiceAction
-        pendingServiceAction = null
+        val action = pendingAction
+        pendingAction = null
         if (PermissionHelper.hasRecordAudio(this) && action != null) {
-            IntercomService.sendCommand(this, action)
+            action()
         } else if (!PermissionHelper.hasRecordAudio(this)) {
             Toast.makeText(this, R.string.permissions_needed, Toast.LENGTH_LONG).show()
         }
@@ -46,6 +60,10 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val defaultName = Build.MODEL.orEmpty().take(16).ifBlank { "Rider" }
+        binding.etRiderName.setText(prefs.getString(KEY_RIDER_NAME, defaultName))
 
         setupClicks()
         observeUiState()
@@ -58,26 +76,42 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupClicks() {
+        binding.btnRidePillion.setOnClickListener {
+            selectedRideMode = RideMode.PILLION
+            updateToggleUis()
+        }
+
+        binding.btnRideGroup.setOnClickListener {
+            selectedRideMode = RideMode.GROUP
+            updateToggleUis()
+        }
+
         binding.btnModeWifiDirect.setOnClickListener {
-            selectedMode = ConnectionMode.WIFI_DIRECT
-            updateModeToggleUi()
+            selectedConnMode = ConnectionMode.WIFI_DIRECT
+            updateToggleUis()
         }
 
         binding.btnModeHotspot.setOnClickListener {
-            selectedMode = ConnectionMode.HOTSPOT_LAN
-            updateModeToggleUi()
+            selectedConnMode = ConnectionMode.HOTSPOT_LAN
+            updateToggleUis()
         }
 
         binding.btnHostRide.setOnClickListener {
-            runWithPermissions(IntercomService.ACTION_HOST_WIFI_DIRECT)
+            val name = saveAndReadRiderName()
+            runWithPermissions {
+                IntercomService.startHost(this, selectedRideMode, selectedConnMode, name)
+            }
         }
 
         binding.btnJoinRide.setOnClickListener {
-            runWithPermissions(IntercomService.ACTION_JOIN_WIFI_DIRECT)
+            val name = saveAndReadRiderName()
+            runWithPermissions {
+                IntercomService.startDiscover(this, selectedConnMode, name)
+            }
         }
 
-        binding.btnHotspotFind.setOnClickListener {
-            runWithPermissions(IntercomService.ACTION_HOTSPOT_FIND)
+        binding.btnDiscoverCancel.setOnClickListener {
+            IntercomService.sendCommand(this, IntercomService.ACTION_DISCONNECT)
         }
 
         binding.btnCancel.setOnClickListener {
@@ -113,7 +147,17 @@ class MainActivity : AppCompatActivity() {
             override fun onStopTrackingTouch(seekBar: SeekBar?) {}
         })
 
-        updateModeToggleUi()
+        updateToggleUis()
+    }
+
+    private fun saveAndReadRiderName(): String {
+        val raw = binding.etRiderName.text?.toString().orEmpty().trim()
+        val finalName = raw.ifBlank { Build.MODEL.orEmpty().take(16).ifBlank { "Rider" } }
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_RIDER_NAME, finalName)
+            .apply()
+        return finalName
     }
 
     private fun observeUiState() {
@@ -130,15 +174,16 @@ class MainActivity : AppCompatActivity() {
         val stateLabel = when (state.connectionState) {
             ConnectionState.IDLE -> "IDLE"
             ConnectionState.HOSTING -> "HOSTING"
-            ConnectionState.DISCOVERING -> "SEARCHING"
-            ConnectionState.CONNECTING -> "CONNECTING"
+            ConnectionState.DISCOVERING -> "SCANNING"
+            ConnectionState.CONNECTING -> "JOINING"
+            ConnectionState.RECONNECTING -> "RECONNECTING"
             ConnectionState.CONNECTED -> if (state.isEncrypted) "CONNECTED • E2EE" else "CONNECTED"
             ConnectionState.ERROR -> "ERROR"
         }
         val stateColor = when (state.connectionState) {
             ConnectionState.CONNECTED -> R.color.accent_green
-            ConnectionState.HOSTING, ConnectionState.DISCOVERING, ConnectionState.CONNECTING ->
-                R.color.accent_amber
+            ConnectionState.HOSTING, ConnectionState.DISCOVERING,
+            ConnectionState.CONNECTING, ConnectionState.RECONNECTING -> R.color.accent_amber
             ConnectionState.ERROR -> R.color.accent_red
             ConnectionState.IDLE -> R.color.text_secondary
         }
@@ -159,21 +204,76 @@ class MainActivity : AppCompatActivity() {
         when (state.connectionState) {
             ConnectionState.IDLE, ConnectionState.ERROR -> {
                 binding.panelDisconnected.visibility = View.VISIBLE
+                binding.panelDiscover.visibility = View.GONE
                 binding.panelConnecting.visibility = View.GONE
                 binding.panelConnected.visibility = View.GONE
+                lastRenderedChannelsSignature = ""
             }
 
-            ConnectionState.HOSTING, ConnectionState.DISCOVERING, ConnectionState.CONNECTING -> {
+            ConnectionState.DISCOVERING -> {
                 binding.panelDisconnected.visibility = View.GONE
+                binding.panelDiscover.visibility = View.VISIBLE
+                binding.panelConnecting.visibility = View.GONE
+                binding.panelConnected.visibility = View.GONE
+                renderDiscoveredChannels(state.discoveredChannels)
+            }
+
+            ConnectionState.HOSTING, ConnectionState.CONNECTING -> {
+                binding.panelDisconnected.visibility = View.GONE
+                binding.panelDiscover.visibility = View.GONE
                 binding.panelConnecting.visibility = View.VISIBLE
                 binding.panelConnected.visibility = View.GONE
                 binding.tvConnectingDetail.text = state.statusMessage
+                if (!state.entryPin.isNullOrBlank()) {
+                    binding.cardHostPin.visibility = View.VISIBLE
+                    binding.tvHostingChannelName.text = state.channelName.ifBlank { "MotoLink" }
+                    binding.tvHostPinValue.text = state.entryPin
+                } else {
+                    binding.cardHostPin.visibility = View.GONE
+                }
             }
 
-            ConnectionState.CONNECTED -> {
+            ConnectionState.CONNECTED, ConnectionState.RECONNECTING -> {
                 binding.panelDisconnected.visibility = View.GONE
+                binding.panelDiscover.visibility = View.GONE
                 binding.panelConnecting.visibility = View.GONE
                 binding.panelConnected.visibility = View.VISIBLE
+
+                val roleLabel = when (state.nodeRole) {
+                    NodeRole.ORIGINAL_HOST -> "HOST"
+                    NodeRole.INTERIM_HOST -> "INTERIM HOST"
+                    NodeRole.MEMBER -> if (state.hopCount > 1) "HOP ${state.hopCount}" else "MEMBER"
+                    NodeRole.NONE -> ""
+                }
+                val modeLabel = if (state.rideMode == RideMode.GROUP) {
+                    "Group ${state.members.size.coerceAtLeast(1)}/8"
+                } else {
+                    "Pillion"
+                }
+                binding.tvActiveChannelInfo.text =
+                    listOf(state.channelName.ifBlank { "MotoLink" }, modeLabel, roleLabel)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" • ")
+
+                if (!state.entryPin.isNullOrBlank()) {
+                    binding.tvActivePinBadge.visibility = View.VISIBLE
+                    binding.tvActivePinBadge.text = "PIN: ${state.entryPin}"
+                } else {
+                    binding.tvActivePinBadge.visibility = View.GONE
+                }
+
+                val rosterText = if (state.members.isEmpty()) {
+                    "Riders: waiting…"
+                } else {
+                    "Riders: " + state.members.joinToString(", ") { m ->
+                        when (m.role) {
+                            NodeRole.ORIGINAL_HOST -> "${m.name} (H)"
+                            NodeRole.INTERIM_HOST -> "${m.name} (IH)"
+                            else -> m.name
+                        }
+                    }
+                }
+                binding.tvRosterLine.text = rosterText
 
                 if (state.isMuted) {
                     binding.btnMuteMic.setText(R.string.btn_unmute_mic)
@@ -194,28 +294,136 @@ class MainActivity : AppCompatActivity() {
         updateBatteryButton(state.isBatteryOptimizationIgnored)
     }
 
-    private fun updateModeToggleUi() {
-        val isWifiDirect = selectedMode == ConnectionMode.WIFI_DIRECT
+    private fun renderDiscoveredChannels(channels: List<DiscoveredChannel>) {
+        val signature = channels.joinToString("|") {
+            "${it.groupId}:${it.advertiserNodeId}:${it.channelName}:${it.memberCount}:${it.hopCount}:${it.transportLabel}"
+        }
+        if (signature == lastRenderedChannelsSignature) return
+        lastRenderedChannelsSignature = signature
+
+        val container = binding.containerChannels
+        container.removeAllViews()
+
+        if (channels.isEmpty()) {
+            val empty = TextView(this).apply {
+                text = getString(R.string.discover_empty)
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                textSize = 15f
+                gravity = Gravity.CENTER
+                setPadding(16, 48, 16, 48)
+            }
+            container.addView(empty)
+            return
+        }
+
+        val dp = resources.displayMetrics.density
+        for (channel in channels) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundResource(R.drawable.bg_card_dark)
+                val pad = (16 * dp).toInt()
+                setPadding(pad, pad, pad, pad)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = (10 * dp).toInt()
+                }
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { showPinEntryDialog(channel) }
+            }
+
+            val title = TextView(this).apply {
+                text = channel.channelName
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                textSize = 19f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            }
+
+            val modeText = if (channel.rideMode == RideMode.GROUP) {
+                "GROUP • ${channel.memberCount}/${channel.maxMembers}"
+            } else {
+                "PILLION"
+            }
+            val meta = TextView(this).apply {
+                text = "$modeText • ${channel.transportLabel}"
+                setTextColor(ContextCompat.getColor(context, R.color.accent_green))
+                textSize = 13f
+                setPadding(0, (4 * dp).toInt(), 0, 0)
+            }
+
+            card.addView(title)
+            card.addView(meta)
+            container.addView(card)
+        }
+    }
+
+    private fun showPinEntryDialog(channel: DiscoveredChannel) {
+        val dp = resources.displayMetrics.density
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(InputFilter.LengthFilter(4))
+            hint = "4-digit PIN"
+            gravity = Gravity.CENTER
+            textSize = 28f
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            setHintTextColor(ContextCompat.getColor(context, R.color.text_muted))
+            setPadding((16 * dp).toInt(), (16 * dp).toInt(), (16 * dp).toInt(), (16 * dp).toInt())
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Join \"${channel.channelName}\"")
+            .setMessage("Enter the 4-digit entry PIN shown on the host phone.")
+            .setView(input)
+            .setPositiveButton("JOIN") { _, _ ->
+                val pin = input.text?.toString().orEmpty().trim()
+                if (pin.length != 4) {
+                    Toast.makeText(this, "Enter exactly 4 digits", Toast.LENGTH_SHORT).show()
+                } else {
+                    val name = saveAndReadRiderName()
+                    IntercomService.joinChannel(
+                        context = this,
+                        groupId = channel.groupId,
+                        advertiserNodeId = channel.advertiserNodeId,
+                        pin = pin,
+                        riderName = name
+                    )
+                }
+            }
+            .setNegativeButton("CANCEL", null)
+            .create()
+        dialog.show()
+    }
+
+    private fun updateToggleUis() {
+        val isPillion = selectedRideMode == RideMode.PILLION
+        binding.btnRidePillion.setBackgroundResource(
+            if (isPillion) R.drawable.bg_toggle_selected else R.drawable.bg_toggle_unselected
+        )
+        binding.btnRidePillion.setTextColor(
+            ContextCompat.getColor(this, if (isPillion) R.color.text_primary else R.color.text_secondary)
+        )
+        binding.btnRideGroup.setBackgroundResource(
+            if (!isPillion) R.drawable.bg_toggle_selected else R.drawable.bg_toggle_unselected
+        )
+        binding.btnRideGroup.setTextColor(
+            ContextCompat.getColor(this, if (!isPillion) R.color.text_primary else R.color.text_secondary)
+        )
+
+        val isWifiDirect = selectedConnMode == ConnectionMode.WIFI_DIRECT
         binding.btnModeWifiDirect.setBackgroundResource(
             if (isWifiDirect) R.drawable.bg_toggle_selected else R.drawable.bg_toggle_unselected
         )
         binding.btnModeWifiDirect.setTextColor(
-            ContextCompat.getColor(
-                this,
-                if (isWifiDirect) R.color.text_primary else R.color.text_secondary
-            )
+            ContextCompat.getColor(this, if (isWifiDirect) R.color.text_primary else R.color.text_secondary)
         )
         binding.btnModeHotspot.setBackgroundResource(
             if (!isWifiDirect) R.drawable.bg_toggle_selected else R.drawable.bg_toggle_unselected
         )
         binding.btnModeHotspot.setTextColor(
-            ContextCompat.getColor(
-                this,
-                if (!isWifiDirect) R.color.text_primary else R.color.text_secondary
-            )
+            ContextCompat.getColor(this, if (!isWifiDirect) R.color.text_primary else R.color.text_secondary)
         )
-        binding.groupWifiDirect.visibility = if (isWifiDirect) View.VISIBLE else View.GONE
-        binding.groupHotspotLan.visibility = if (!isWifiDirect) View.VISIBLE else View.GONE
     }
 
     private fun refreshBatteryUi() {
@@ -232,13 +440,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun runWithPermissions(action: String) {
+    private fun runWithPermissions(action: () -> Unit) {
         val missing = PermissionHelper.missingPermissions(this)
         if (missing.isEmpty()) {
-            IntercomService.sendCommand(this, action)
+            action()
         } else {
-            pendingServiceAction = action
+            pendingAction = action
             permissionLauncher.launch(missing)
         }
+    }
+
+    companion object {
+        private const val PREFS_NAME = "motolink_prefs"
+        private const val KEY_RIDER_NAME = "rider_name"
     }
 }

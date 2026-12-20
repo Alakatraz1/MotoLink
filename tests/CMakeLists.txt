@@ -46,6 +46,9 @@ find_package(Threads REQUIRED)
 add_executable(motolink_unit_tests
     native_unit_test.cpp
     ${CPP_DIR}/CryptoSession.cpp
+    ${CPP_DIR}/GroupCrypto.cpp
+    ${CPP_DIR}/MultiSpeakerMixer.cpp
+    ${CPP_DIR}/MeshRouter.cpp
     ${CPP_DIR}/UdpTransport.cpp
     ${CPP_DIR}/VadProcessor.cpp
     ${CPP_DIR}/OpusWrapper.cpp

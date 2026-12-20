@@ -10,28 +10,31 @@
 
 #include <oboe/Oboe.h>
 
-#include "JitterBuffer.h"
 #include "LockFreeRingBuffer.h"
+#include "MeshTransport.h"
+#include "MultiSpeakerMixer.h"
 #include "OpusWrapper.h"
 #include "Protocol.h"
-#include "UdpTransport.h"
 #include "VadProcessor.h"
 
 namespace motolink {
 
 /**
- * Full-duplex ultra-low-battery native audio engine.
+ * Full-duplex ultra-low-battery native mesh audio engine.
  * - Oboe AAudio streams (PowerSaving mode, Shared, VoiceCommunication preset).
  * - Lock-free SPSC ring buffers isolate audio callbacks from codec & network threads.
- * - eventfd-backed RX poll(-1) sleeps with zero idle wakeups.
+ * - eventfd-backed RX poll(-1) handles BOTH UDP and BLE L2CAP relay packets with zero idle wakeups.
+ * - MultiSpeakerMixer decodes and saturating-mixes up to 4 concurrent talkers.
  * - True hardware mute stops capture stream while keeping playback/BT SCO continuously alive.
  * - Idle output stream pause is applied ONLY on non-Bluetooth routes so BT headsets never
  *   disconnect/reconnect or beep during quiet highway stretches.
- * - Optional X25519 + XChaCha20-Poly1305 E2EE in UdpTransport.
  */
 class AudioEngine {
 public:
     using SessionReopenedCallback = std::function<void(int32_t)>;
+    using RelayTxCallback = std::function<void(int32_t, const uint8_t*, size_t)>;
+    using ControlPacketCallback =
+        std::function<void(uint16_t, uint8_t, const uint8_t*, size_t)>;
 
     AudioEngine();
     ~AudioEngine();
@@ -40,22 +43,34 @@ public:
     AudioEngine& operator=(const AudioEngine&) = delete;
 
     void setSessionReopenedCallback(SessionReopenedCallback cb);
+    void setRelayTxCallback(RelayTxCallback cb);
+    void setControlPacketCallback(ControlPacketCallback cb);
 
-    bool start(const std::string& peerIp,
-               uint16_t port,
-               float vadThreshold,
-               const uint8_t* localSecret = nullptr,
-               const uint8_t* localPublic = nullptr,
-               const uint8_t* peerPublic = nullptr,
-               bool isBluetoothRoute = false);
+    bool startGroup(uint16_t bindPort,
+                    float vadThreshold,
+                    const uint8_t groupMasterKey[kCryptoKeyBytes],
+                    uint16_t localNodeId,
+                    bool relayEnabled,
+                    uint8_t defaultTtl,
+                    bool isBluetoothRoute);
     void stop();
 
     void setMuted(bool muted) noexcept;
     void setVadThreshold(float threshold) noexcept;
     void setBluetoothRoute(bool isBluetooth) noexcept;
 
+    bool addUdpPeer(const std::string& ip, uint16_t port) noexcept;
+    void removeUdpPeer(const std::string& ip) noexcept;
+    void clearUdpPeers() noexcept;
+
+    bool addRelayLink(int32_t linkId) noexcept;
+    void removeRelayLink(int32_t linkId) noexcept;
+    void injectRelayPacket(int32_t linkId, const uint8_t* data, size_t len) noexcept;
+
+    bool sendControlPacket(const uint8_t* data, size_t len) noexcept;
+
     /**
-     * Reopens Oboe input/output streams after Bluetooth route changes without dropping UDP.
+     * Reopens Oboe input/output streams after Bluetooth route changes without dropping mesh links.
      * Returns the new input audio session ID (> 0) for attaching hardware NS/AEC, or 0 on error.
      */
     int32_t restartStreams();
@@ -110,13 +125,13 @@ private:
 
     VadProcessor vad_{kSampleRate};
     OpusWrapper opus_;
-    UdpTransport transport_;
-
-    std::mutex jitterMutex_;
-    JitterBuffer jitterBuffer_;
+    MultiSpeakerMixer mixer_;
+    MeshTransport meshTransport_;
 
     std::mutex callbackMutex_;
     SessionReopenedCallback sessionReopenedCallback_;
+    RelayTxCallback relayTxCallback_;
+    ControlPacketCallback controlPacketCallback_;
 
     std::mutex streamMutex_;
     std::shared_ptr<oboe::AudioStream> inputStream_;
@@ -132,6 +147,7 @@ private:
     std::atomic<bool> outputWakeRequested_{false};
     std::atomic<bool> needsStreamRestart_{false};
     std::atomic<int32_t> inputSessionId_{0};
+    std::atomic<uint32_t> ctrlSeq_{0};
 
     std::thread rxThread_;
     std::thread codecThread_;

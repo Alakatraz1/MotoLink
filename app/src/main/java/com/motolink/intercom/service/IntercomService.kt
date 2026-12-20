@@ -20,8 +20,12 @@ import com.motolink.intercom.audio.BluetoothAudioRouter
 import com.motolink.intercom.audio.NativeAudioBridge
 import com.motolink.intercom.model.ConnectionMode
 import com.motolink.intercom.model.ConnectionState
+import com.motolink.intercom.model.DiscoveredChannel
+import com.motolink.intercom.model.GroupMember
 import com.motolink.intercom.model.IntercomUiState
-import com.motolink.intercom.network.PeerDiscoveryManager
+import com.motolink.intercom.model.NodeRole
+import com.motolink.intercom.model.RideMode
+import com.motolink.intercom.network.GroupSessionController
 import com.motolink.intercom.util.BatteryOptimizationHelper
 import com.motolink.intercom.util.PermissionHelper
 import kotlinx.coroutines.CoroutineScope
@@ -35,17 +39,17 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
- * ForegroundService that owns the MotoLink intercom session so audio survives screen-off
- * riding in a pocket across Android 11–15 (including aggressive OEM battery managers).
+ * ForegroundService that owns the MotoLink v2.0 intercom session so audio and mesh relay
+ * survive screen-off riding in a pocket across Android 11–15.
  *
- * Holds a PARTIAL_WAKE_LOCK strictly while connected, and NEVER acquires Wi-Fi high-perf locks.
+ * Holds a PARTIAL_WAKE_LOCK strictly while active, and NEVER acquires Wi-Fi high-perf locks.
  */
 class IntercomService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private lateinit var audioRouter: BluetoothAudioRouter
-    private lateinit var discoveryManager: PeerDiscoveryManager
+    private lateinit var sessionController: GroupSessionController
     private lateinit var notificationManager: NotificationManager
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -88,24 +92,74 @@ class IntercomService : Service() {
             }
         }
 
-        discoveryManager = PeerDiscoveryManager(
+        sessionController = GroupSessionController(
             context = this,
             scope = serviceScope,
-            onStatus = { message ->
-                _uiState.update { it.copy(statusMessage = message) }
-                if (foregroundStarted) {
-                    notificationManager.notify(NOTIFICATION_ID, buildNotification())
+            callbacks = object : GroupSessionController.Callbacks {
+                override fun onStateChanged(state: ConnectionState, message: String) {
+                    _uiState.update {
+                        it.copy(
+                            connectionState = state,
+                            statusMessage = message,
+                            isEncrypted = (state == ConnectionState.CONNECTED ||
+                                state == ConnectionState.RECONNECTING) && isEngineActive
+                        )
+                    }
+                    if (foregroundStarted) {
+                        notificationManager.notify(NOTIFICATION_ID, buildNotification())
+                    }
                 }
-            },
-            onPeerFound = { peerIp, localSecretKey, localPublicKey, peerPublicKey ->
-                startConnectedAudio(peerIp, localSecretKey, localPublicKey, peerPublicKey)
-            },
-            onError = { message ->
-                stopSession(
-                    newState = ConnectionState.ERROR,
-                    message = message,
-                    stopSelfAfter = false
-                )
+
+                override fun onChannelsUpdated(channels: List<DiscoveredChannel>) {
+                    _uiState.update { it.copy(discoveredChannels = channels) }
+                }
+
+                override fun onSessionInfoUpdated(
+                    channelName: String,
+                    entryPin: String?,
+                    groupId: Int,
+                    localNodeId: Int,
+                    role: NodeRole,
+                    hopCount: Int,
+                    rideMode: RideMode,
+                    connectionMode: ConnectionMode,
+                    members: List<GroupMember>
+                ) {
+                    _uiState.update {
+                        it.copy(
+                            channelName = channelName,
+                            entryPin = entryPin,
+                            groupId = groupId,
+                            localNodeId = localNodeId,
+                            nodeRole = role,
+                            hopCount = hopCount,
+                            rideMode = rideMode,
+                            connectionMode = connectionMode,
+                            members = members
+                        )
+                    }
+                    if (foregroundStarted) {
+                        notificationManager.notify(NOTIFICATION_ID, buildNotification())
+                    }
+                }
+
+                override fun onStartAudioEngine(
+                    groupMasterKey: ByteArray,
+                    localNodeId: Int,
+                    relayEnabled: Boolean,
+                    defaultTtl: Int,
+                    primaryPeerIp: String?
+                ) {
+                    startMeshAudio(groupMasterKey, localNodeId, relayEnabled, defaultTtl, primaryPeerIp)
+                }
+
+                override fun onError(message: String) {
+                    stopSession(
+                        newState = ConnectionState.ERROR,
+                        message = message,
+                        stopSelfAfter = false
+                    )
+                }
             }
         )
 
@@ -114,52 +168,71 @@ class IntercomService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_HOST_WIFI_DIRECT -> {
+            ACTION_HOST_RIDE -> {
                 if (!ensureForeground()) return START_NOT_STICKY
                 stopAudioOnly()
+                val rideMode = enumOrDefault(intent.getStringExtra(EXTRA_RIDE_MODE), RideMode.PILLION)
+                val connMode = enumOrDefault(intent.getStringExtra(EXTRA_CONN_MODE), ConnectionMode.WIFI_DIRECT)
+                val name = intent.getStringExtra(EXTRA_CHANNEL_NAME).orEmpty().ifBlank { "MotoLink" }
                 _uiState.update {
                     it.copy(
-                        connectionMode = ConnectionMode.WIFI_DIRECT,
+                        rideMode = rideMode,
+                        connectionMode = connMode,
+                        riderName = name,
+                        channelName = name,
+                        entryPin = null,
+                        discoveredChannels = emptyList(),
+                        members = emptyList(),
+                        isMuted = false,
                         connectionState = ConnectionState.HOSTING,
-                        peerIp = null,
-                        isMuted = false,
-                        statusMessage = "Preparing 5 GHz Wi-Fi Direct group…"
+                        statusMessage = "Creating channel \"$name\"…"
                     )
                 }
                 notificationManager.notify(NOTIFICATION_ID, buildNotification())
-                discoveryManager.startHostWifiDirect()
+                sessionController.startHost(rideMode, connMode, name, name)
             }
 
-            ACTION_JOIN_WIFI_DIRECT -> {
+            ACTION_START_DISCOVER -> {
                 if (!ensureForeground()) return START_NOT_STICKY
                 stopAudioOnly()
+                val connMode = enumOrDefault(intent.getStringExtra(EXTRA_CONN_MODE), ConnectionMode.WIFI_DIRECT)
+                val riderName = intent.getStringExtra(EXTRA_RIDER_NAME).orEmpty().ifBlank { "Rider" }
                 _uiState.update {
                     it.copy(
-                        connectionMode = ConnectionMode.WIFI_DIRECT,
-                        connectionState = ConnectionState.DISCOVERING,
-                        peerIp = null,
+                        connectionMode = connMode,
+                        riderName = riderName,
+                        entryPin = null,
+                        discoveredChannels = emptyList(),
+                        members = emptyList(),
                         isMuted = false,
-                        statusMessage = "Connecting to rider phone…"
+                        connectionState = ConnectionState.DISCOVERING,
+                        statusMessage = "Scanning nearby MotoLink channels…"
                     )
                 }
                 notificationManager.notify(NOTIFICATION_ID, buildNotification())
-                discoveryManager.startJoinWifiDirect()
+                sessionController.startDiscoverChannels(connMode, riderName)
             }
 
-            ACTION_HOTSPOT_FIND -> {
+            ACTION_JOIN_CHANNEL -> {
                 if (!ensureForeground()) return START_NOT_STICKY
-                stopAudioOnly()
-                _uiState.update {
-                    it.copy(
-                        connectionMode = ConnectionMode.HOTSPOT_LAN,
-                        connectionState = ConnectionState.DISCOVERING,
-                        peerIp = null,
-                        isMuted = false,
-                        statusMessage = "Scanning hotspot / LAN for peer…"
-                    )
+                val groupId = intent.getIntExtra(EXTRA_GROUP_ID, 0)
+                val advertiserNodeId = intent.getIntExtra(EXTRA_ADVERTISER_NODE_ID, 0)
+                val pin = intent.getStringExtra(EXTRA_PIN).orEmpty()
+                val riderName = intent.getStringExtra(EXTRA_RIDER_NAME).orEmpty().ifBlank { "Rider" }
+                val target = _uiState.value.discoveredChannels.firstOrNull {
+                    it.groupId == groupId && (advertiserNodeId == 0 || it.advertiserNodeId == advertiserNodeId)
+                } ?: _uiState.value.discoveredChannels.firstOrNull { it.groupId == groupId }
+
+                if (target == null) {
+                    _uiState.update {
+                        it.copy(
+                            connectionState = ConnectionState.DISCOVERING,
+                            statusMessage = "Channel disappeared — please tap another."
+                        )
+                    }
+                    return START_NOT_STICKY
                 }
-                notificationManager.notify(NOTIFICATION_ID, buildNotification())
-                discoveryManager.startHotspotLanDiscovery()
+                sessionController.joinChannel(target, pin, riderName)
             }
 
             ACTION_TOGGLE_MUTE -> {
@@ -206,52 +279,38 @@ class IntercomService : Service() {
             message = "Ready to ride",
             stopSelfAfter = false
         )
+        sessionController.shutdown()
         audioRouter.shutdown()
         serviceScope.cancel()
         super.onDestroy()
     }
 
-    private fun startConnectedAudio(
-        peerIp: String,
-        localSecretKey: ByteArray,
-        localPublicKey: ByteArray,
-        peerPublicKey: ByteArray
+    private fun startMeshAudio(
+        groupMasterKey: ByteArray,
+        localNodeId: Int,
+        relayEnabled: Boolean,
+        defaultTtl: Int,
+        primaryPeerIp: String?
     ) {
-        val currentState = _uiState.value.connectionState
-        if (currentState == ConnectionState.CONNECTING || currentState == ConnectionState.CONNECTED) {
-            localSecretKey.fill(0)
-            return
-        }
-        _uiState.update {
-            it.copy(
-                connectionState = ConnectionState.CONNECTING,
-                peerIp = peerIp,
-                isEncrypted = false,
-                statusMessage = "Starting encrypted audio link ($peerIp)…"
-            )
-        }
-        if (foregroundStarted) {
-            notificationManager.notify(NOTIFICATION_ID, buildNotification())
-        }
-
         val route = audioRouter.start()
         _uiState.update { it.copy(audioRoute = route) }
 
         val threshold = NativeAudioBridge.voxLevelToThreshold(_uiState.value.voxLevel)
         serviceScope.launch(Dispatchers.IO) {
             val started = try {
-                NativeAudioBridge.startEngine(
-                    peerIp = peerIp,
-                    port = PeerDiscoveryManager.AUDIO_PORT,
+                NativeAudioBridge.startMeshEngine(
+                    port = GroupSessionController.AUDIO_PORT,
                     vadThreshold = threshold,
-                    localSecretKey = localSecretKey,
-                    localPublicKey = localPublicKey,
-                    peerPublicKey = peerPublicKey,
+                    groupMasterKey = groupMasterKey,
+                    localNodeId = localNodeId,
+                    relayEnabled = relayEnabled,
+                    defaultTtl = defaultTtl,
                     isBluetoothRoute = route.isBluetooth
                 )
             } finally {
-                localSecretKey.fill(0)
+                groupMasterKey.fill(0)
             }
+
             if (!started) {
                 audioRouter.stop()
                 stopSession(
@@ -260,6 +319,10 @@ class IntercomService : Service() {
                     stopSelfAfter = false
                 )
                 return@launch
+            }
+
+            if (!primaryPeerIp.isNullOrBlank()) {
+                NativeAudioBridge.addUdpPeer(primaryPeerIp, GroupSessionController.AUDIO_PORT)
             }
 
             isEngineActive = true
@@ -275,15 +338,7 @@ class IntercomService : Service() {
             }
 
             acquireWakeLock()
-
-            _uiState.update {
-                it.copy(
-                    connectionState = ConnectionState.CONNECTED,
-                    peerIp = peerIp,
-                    isEncrypted = true,
-                    statusMessage = "Connected • E2EE • $peerIp"
-                )
-            }
+            _uiState.update { it.copy(isEncrypted = true, peerIp = primaryPeerIp) }
             if (foregroundStarted) {
                 notificationManager.notify(NOTIFICATION_ID, buildNotification())
             }
@@ -295,7 +350,7 @@ class IntercomService : Service() {
         message: String,
         stopSelfAfter: Boolean
     ) {
-        discoveryManager.stop()
+        sessionController.stop()
         stopAudioOnly()
         releaseWakeLock()
 
@@ -305,9 +360,16 @@ class IntercomService : Service() {
         _uiState.update {
             it.copy(
                 connectionState = newState,
+                nodeRole = NodeRole.NONE,
+                entryPin = null,
+                groupId = 0,
+                localNodeId = 0,
+                hopCount = 0,
                 peerIp = null,
                 isMuted = false,
                 isEncrypted = false,
+                discoveredChannels = emptyList(),
+                members = emptyList(),
                 audioRoute = route,
                 statusMessage = message,
                 isBatteryOptimizationIgnored =
@@ -452,16 +514,20 @@ class IntercomService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val modeTag = if (state.rideMode == RideMode.GROUP) {
+            "Group ${state.members.size.coerceAtLeast(1)}/8"
+        } else {
+            "Pillion"
+        }
         val title = when (state.connectionState) {
             ConnectionState.CONNECTED -> when {
-                state.isMuted && state.isEncrypted -> "MotoLink • Connected (E2EE, Muted)"
-                state.isMuted -> "MotoLink • Connected (Muted)"
-                state.isEncrypted -> "MotoLink • Connected (E2EE)"
-                else -> "MotoLink • Connected"
+                state.isMuted -> "MotoLink • $modeTag (Muted)"
+                else -> "MotoLink • $modeTag (E2EE)"
             }
-            ConnectionState.HOSTING -> "MotoLink • Hosting ride"
-            ConnectionState.DISCOVERING -> "MotoLink • Searching for peer"
-            ConnectionState.CONNECTING -> "MotoLink • Connecting"
+            ConnectionState.RECONNECTING -> "MotoLink • Reconnecting…"
+            ConnectionState.HOSTING -> "MotoLink • Hosting ${state.entryPin?.let { "(PIN $it)" } ?: ""}"
+            ConnectionState.DISCOVERING -> "MotoLink • Scanning channels"
+            ConnectionState.CONNECTING -> "MotoLink • Joining channel"
             else -> "MotoLink"
         }
 
@@ -482,22 +548,80 @@ class IntercomService : Service() {
             .build()
     }
 
+    private inline fun <reified T : Enum<T>> enumOrDefault(name: String?, default: T): T {
+        if (name.isNullOrBlank()) return default
+        return runCatching { enumValueOf<T>(name) }.getOrDefault(default)
+    }
+
     companion object {
         private const val TAG = "MotoLinkService"
         private const val CHANNEL_ID = "motolink_intercom"
         private const val NOTIFICATION_ID = 1001
 
-        const val ACTION_HOST_WIFI_DIRECT = "com.motolink.intercom.action.HOST_WIFI_DIRECT"
-        const val ACTION_JOIN_WIFI_DIRECT = "com.motolink.intercom.action.JOIN_WIFI_DIRECT"
-        const val ACTION_HOTSPOT_FIND = "com.motolink.intercom.action.HOTSPOT_FIND"
+        const val ACTION_HOST_RIDE = "com.motolink.intercom.action.HOST_RIDE"
+        const val ACTION_START_DISCOVER = "com.motolink.intercom.action.START_DISCOVER"
+        const val ACTION_JOIN_CHANNEL = "com.motolink.intercom.action.JOIN_CHANNEL"
         const val ACTION_TOGGLE_MUTE = "com.motolink.intercom.action.TOGGLE_MUTE"
         const val ACTION_SET_VOX = "com.motolink.intercom.action.SET_VOX"
         const val ACTION_DISCONNECT = "com.motolink.intercom.action.DISCONNECT"
         const val ACTION_REFRESH_ROUTE = "com.motolink.intercom.action.REFRESH_ROUTE"
+
+        const val EXTRA_RIDE_MODE = "extra_ride_mode"
+        const val EXTRA_CONN_MODE = "extra_conn_mode"
+        const val EXTRA_CHANNEL_NAME = "extra_channel_name"
+        const val EXTRA_RIDER_NAME = "extra_rider_name"
+        const val EXTRA_GROUP_ID = "extra_group_id"
+        const val EXTRA_ADVERTISER_NODE_ID = "extra_advertiser_node_id"
+        const val EXTRA_PIN = "extra_pin"
         const val EXTRA_VOX_LEVEL = "extra_vox_level"
 
         private val _uiState = MutableStateFlow(IntercomUiState())
         val uiState: StateFlow<IntercomUiState> = _uiState.asStateFlow()
+
+        fun startHost(
+            context: Context,
+            rideMode: RideMode,
+            connectionMode: ConnectionMode,
+            channelName: String
+        ) {
+            val intent = Intent(context, IntercomService::class.java).apply {
+                action = ACTION_HOST_RIDE
+                putExtra(EXTRA_RIDE_MODE, rideMode.name)
+                putExtra(EXTRA_CONN_MODE, connectionMode.name)
+                putExtra(EXTRA_CHANNEL_NAME, channelName)
+            }
+            context.startForegroundService(intent)
+        }
+
+        fun startDiscover(
+            context: Context,
+            connectionMode: ConnectionMode,
+            riderName: String
+        ) {
+            val intent = Intent(context, IntercomService::class.java).apply {
+                action = ACTION_START_DISCOVER
+                putExtra(EXTRA_CONN_MODE, connectionMode.name)
+                putExtra(EXTRA_RIDER_NAME, riderName)
+            }
+            context.startForegroundService(intent)
+        }
+
+        fun joinChannel(
+            context: Context,
+            groupId: Int,
+            advertiserNodeId: Int,
+            pin: String,
+            riderName: String
+        ) {
+            val intent = Intent(context, IntercomService::class.java).apply {
+                action = ACTION_JOIN_CHANNEL
+                putExtra(EXTRA_GROUP_ID, groupId)
+                putExtra(EXTRA_ADVERTISER_NODE_ID, advertiserNodeId)
+                putExtra(EXTRA_PIN, pin)
+                putExtra(EXTRA_RIDER_NAME, riderName)
+            }
+            context.startForegroundService(intent)
+        }
 
         fun sendCommand(context: Context, action: String, voxLevel: Int? = null) {
             val intent = Intent(context, IntercomService::class.java).apply {
@@ -506,14 +630,7 @@ class IntercomService : Service() {
                     putExtra(EXTRA_VOX_LEVEL, voxLevel)
                 }
             }
-            val startsSession = action == ACTION_HOST_WIFI_DIRECT ||
-                action == ACTION_JOIN_WIFI_DIRECT ||
-                action == ACTION_HOTSPOT_FIND
-            if (startsSession) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            context.startService(intent)
         }
     }
 }

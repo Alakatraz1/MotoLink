@@ -5,7 +5,7 @@
     android:layout_height="match_parent"
     android:background="@color/amoled_black"
     android:orientation="vertical"
-    android:padding="20dp">
+    android:padding="18dp">
 
     <!-- TOP STATUS BAR (Zero animations, pure AMOLED black) -->
     <LinearLayout
@@ -13,7 +13,7 @@
         android:layout_height="wrap_content"
         android:background="@drawable/bg_card_dark"
         android:orientation="vertical"
-        android:padding="16dp">
+        android:padding="14dp">
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -27,7 +27,7 @@
                 android:layout_weight="1"
                 android:text="@string/app_name"
                 android:textColor="@color/text_primary"
-                android:textSize="22sp"
+                android:textSize="21sp"
                 android:textStyle="bold" />
 
             <TextView
@@ -35,13 +35,13 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:background="@drawable/bg_toggle_unselected"
-                android:paddingStart="12dp"
-                android:paddingTop="6dp"
-                android:paddingEnd="12dp"
-                android:paddingBottom="6dp"
+                android:paddingStart="10dp"
+                android:paddingTop="5dp"
+                android:paddingEnd="10dp"
+                android:paddingBottom="5dp"
                 android:text="IDLE"
                 android:textColor="@color/text_secondary"
-                android:textSize="13sp"
+                android:textSize="12sp"
                 android:textStyle="bold" />
         </LinearLayout>
 
@@ -49,10 +49,10 @@
             android:id="@+id/tvAudioRoute"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
+            android:layout_marginTop="8dp"
             android:text="Audio: Phone Speaker"
             android:textColor="@color/text_secondary"
-            android:textSize="15sp" />
+            android:textSize="14sp" />
 
         <TextView
             android:id="@+id/tvStatusMessage"
@@ -61,74 +61,141 @@
             android:layout_marginTop="4dp"
             android:text="Ready to ride"
             android:textColor="@color/text_primary"
-            android:textSize="15sp" />
+            android:textSize="14sp" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
+            android:layout_marginTop="6dp"
             android:text="@string/battery_tip"
             android:textColor="@color/text_muted"
-            android:textSize="12sp" />
+            android:textSize="11sp" />
     </LinearLayout>
 
     <!-- DISCONNECTED PANEL -->
-    <LinearLayout
+    <ScrollView
         android:id="@+id/panelDisconnected"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_marginTop="20dp"
+        android:layout_marginTop="14dp"
         android:layout_weight="1"
-        android:gravity="center_vertical"
-        android:orientation="vertical">
+        android:fillViewport="true">
 
-        <!-- Connection Mode Toggle -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="18dp"
-            android:orientation="horizontal">
-
-            <Button
-                android:id="@+id/btnModeWifiDirect"
-                android:layout_width="0dp"
-                android:layout_height="52dp"
-                android:layout_marginEnd="6dp"
-                android:layout_weight="1"
-                android:background="@drawable/bg_toggle_selected"
-                android:stateListAnimator="@null"
-                android:text="@string/mode_wifi_direct"
-                android:textAllCaps="false"
-                android:textColor="@color/text_primary"
-                android:textSize="13sp"
-                android:textStyle="bold" />
-
-            <Button
-                android:id="@+id/btnModeHotspot"
-                android:layout_width="0dp"
-                android:layout_height="52dp"
-                android:layout_marginStart="6dp"
-                android:layout_weight="1"
-                android:background="@drawable/bg_toggle_unselected"
-                android:stateListAnimator="@null"
-                android:text="@string/mode_hotspot_lan"
-                android:textAllCaps="false"
-                android:textColor="@color/text_secondary"
-                android:textSize="13sp"
-                android:textStyle="bold" />
-        </LinearLayout>
-
-        <!-- Wi-Fi Direct Buttons -->
-        <LinearLayout
-            android:id="@+id/groupWifiDirect"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
             android:orientation="vertical">
+
+            <!-- Ride Mode Toggle: Pillion vs Group Mesh -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="10dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnRidePillion"
+                    android:layout_width="0dp"
+                    android:layout_height="50dp"
+                    android:layout_marginEnd="5dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_toggle_selected"
+                    android:stateListAnimator="@null"
+                    android:text="@string/ride_mode_pillion"
+                    android:textAllCaps="false"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnRideGroup"
+                    android:layout_width="0dp"
+                    android:layout_height="50dp"
+                    android:layout_marginStart="5dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_toggle_unselected"
+                    android:stateListAnimator="@null"
+                    android:text="@string/ride_mode_group"
+                    android:textAllCaps="false"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <!-- Link Mode Toggle: Wi-Fi Direct vs Hotspot LAN -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="14dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnModeWifiDirect"
+                    android:layout_width="0dp"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="5dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_toggle_selected"
+                    android:stateListAnimator="@null"
+                    android:text="@string/mode_wifi_direct"
+                    android:textAllCaps="false"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnModeHotspot"
+                    android:layout_width="0dp"
+                    android:layout_height="44dp"
+                    android:layout_marginStart="5dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_toggle_unselected"
+                    android:stateListAnimator="@null"
+                    android:text="@string/mode_hotspot_lan"
+                    android:textAllCaps="false"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <!-- Rider / Channel Name -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="16dp"
+                android:background="@drawable/bg_card_dark"
+                android:orientation="vertical"
+                android:padding="12dp">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/rider_name_label"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <EditText
+                    android:id="@+id/etRiderName"
+                    android:layout_width="match_parent"
+                    android:layout_height="46dp"
+                    android:layout_marginTop="4dp"
+                    android:background="@android:color/transparent"
+                    android:hint="@string/rider_name_hint"
+                    android:imeOptions="actionDone"
+                    android:inputType="textPersonName"
+                    android:maxLength="16"
+                    android:singleLine="true"
+                    android:textColor="@color/text_primary"
+                    android:textColorHint="@color/text_muted"
+                    android:textSize="17sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
 
             <Button
                 android:id="@+id/btnHostRide"
                 android:layout_width="match_parent"
-                android:layout_height="104dp"
+                android:layout_height="96dp"
                 android:background="@drawable/bg_btn_green"
                 android:stateListAnimator="@null"
                 android:text="@string/btn_host_ride"
@@ -139,84 +206,148 @@
             <Button
                 android:id="@+id/btnJoinRide"
                 android:layout_width="match_parent"
-                android:layout_height="104dp"
-                android:layout_marginTop="16dp"
+                android:layout_height="96dp"
+                android:layout_marginTop="14dp"
                 android:background="@drawable/bg_btn_blue"
                 android:stateListAnimator="@null"
                 android:text="@string/btn_join_ride"
                 android:textColor="@color/text_primary"
                 android:textSize="22sp"
                 android:textStyle="bold" />
-        </LinearLayout>
 
-        <!-- Hotspot LAN Fallback Controls -->
-        <LinearLayout
-            android:id="@+id/groupHotspotLan"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:visibility="gone">
-
-            <TextView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginBottom="16dp"
-                android:text="@string/hotspot_hint"
-                android:textAlignment="center"
-                android:textColor="@color/text_secondary"
-                android:textSize="14sp" />
-
+            <!-- 1-Tap OEM Battery Killer Exemption -->
             <Button
-                android:id="@+id/btnHotspotFind"
+                android:id="@+id/btnBatteryOpt"
                 android:layout_width="match_parent"
-                android:layout_height="112dp"
-                android:background="@drawable/bg_btn_amber"
+                android:layout_height="52dp"
+                android:layout_marginTop="18dp"
+                android:background="@drawable/bg_card_dark"
                 android:stateListAnimator="@null"
-                android:text="@string/btn_hotspot_find"
-                android:textColor="@color/text_primary"
-                android:textSize="20sp"
+                android:text="@string/btn_battery_opt_fix"
+                android:textColor="@color/accent_amber"
+                android:textSize="13sp"
                 android:textStyle="bold" />
         </LinearLayout>
+    </ScrollView>
 
-        <!-- 1-Tap OEM Battery Killer Exemption -->
-        <Button
-            android:id="@+id/btnBatteryOpt"
+    <!-- DISCOVER CHANNELS PANEL (Named hosts & relays list -> tap to enter 4-digit PIN) -->
+    <LinearLayout
+        android:id="@+id/panelDiscover"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_marginTop="14dp"
+        android:layout_weight="1"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <TextView
             android:layout_width="match_parent"
-            android:layout_height="56dp"
-            android:layout_marginTop="24dp"
-            android:background="@drawable/bg_card_dark"
+            android:layout_height="wrap_content"
+            android:text="@string/discover_title"
+            android:textColor="@color/text_primary"
+            android:textSize="18sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="@string/pin_prompt_hint"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <ScrollView
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_marginTop="12dp"
+            android:layout_weight="1">
+
+            <LinearLayout
+                android:id="@+id/containerChannels"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+        </ScrollView>
+
+        <Button
+            android:id="@+id/btnDiscoverCancel"
+            android:layout_width="match_parent"
+            android:layout_height="76dp"
+            android:layout_marginTop="12dp"
+            android:background="@drawable/bg_btn_red"
             android:stateListAnimator="@null"
-            android:text="@string/btn_battery_opt_fix"
-            android:textColor="@color/accent_amber"
-            android:textSize="14sp"
+            android:text="@string/btn_cancel"
+            android:textColor="@color/text_primary"
+            android:textSize="20sp"
             android:textStyle="bold" />
     </LinearLayout>
 
-    <!-- CONNECTING / HOSTING PANEL -->
+    <!-- HOSTING / CONNECTING PANEL -->
     <LinearLayout
         android:id="@+id/panelConnecting"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_marginTop="20dp"
+        android:layout_marginTop="18dp"
         android:layout_weight="1"
         android:gravity="center"
         android:orientation="vertical"
         android:visibility="gone">
 
+        <LinearLayout
+            android:id="@+id/cardHostPin"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="20dp"
+            android:background="@drawable/bg_card_dark"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:padding="22dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tvHostingChannelName"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="MotoLink Channel"
+                android:textColor="@color/text_secondary"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="ENTRY PIN"
+                android:textColor="@color/text_muted"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvHostPinValue"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:letterSpacing="0.25"
+                android:text="0000"
+                android:textColor="@color/accent_green"
+                android:textSize="48sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
         <TextView
             android:id="@+id/tvConnectingDetail"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="28dp"
-            android:text="Waiting for peer…"
+            android:layout_marginBottom="24dp"
+            android:text="Waiting for rider…"
             android:textAlignment="center"
             android:textColor="@color/text_primary"
-            android:textSize="18sp" />
+            android:textSize="17sp" />
 
         <Button
             android:id="@+id/btnCancel"
             android:layout_width="match_parent"
-            android:layout_height="92dp"
+            android:layout_height="84dp"
             android:background="@drawable/bg_btn_red"
             android:stateListAnimator="@null"
             android:text="@string/btn_cancel"
@@ -225,21 +356,67 @@
             android:textStyle="bold" />
     </LinearLayout>
 
-    <!-- CONNECTED PANEL (Zero GPU animations, zero waveforms, zero meters) -->
+    <!-- CONNECTED / RECONNECTING PANEL (Zero GPU animations, zero waveforms, zero meters) -->
     <LinearLayout
         android:id="@+id/panelConnected"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_marginTop="20dp"
+        android:layout_marginTop="14dp"
         android:layout_weight="1"
         android:gravity="center_vertical"
         android:orientation="vertical"
         android:visibility="gone">
 
+        <!-- Static Session / Mesh Info Card -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="16dp"
+            android:background="@drawable/bg_card_dark"
+            android:orientation="vertical"
+            android:padding="14dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tvActiveChannelInfo"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Channel"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvActivePinBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="PIN: 0000"
+                    android:textColor="@color/accent_green"
+                    android:textSize="14sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvRosterLine"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="Riders: —"
+                android:textColor="@color/text_secondary"
+                android:textSize="13sp" />
+        </LinearLayout>
+
         <Button
             android:id="@+id/btnMuteMic"
             android:layout_width="match_parent"
-            android:layout_height="120dp"
+            android:layout_height="112dp"
             android:background="@drawable/bg_btn_green"
             android:stateListAnimator="@null"
             android:text="@string/btn_mute_mic"
@@ -250,10 +427,10 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="24dp"
+            android:layout_marginTop="18dp"
             android:background="@drawable/bg_card_dark"
             android:orientation="vertical"
-            android:padding="18dp">
+            android:padding="16dp">
 
             <TextView
                 android:id="@+id/tvVoxLabel"
@@ -261,14 +438,14 @@
                 android:layout_height="wrap_content"
                 android:text="Wind / VOX Sensitivity: 5 / 10"
                 android:textColor="@color/text_primary"
-                android:textSize="16sp"
+                android:textSize="15sp"
                 android:textStyle="bold" />
 
             <SeekBar
                 android:id="@+id/seekVox"
                 android:layout_width="match_parent"
-                android:layout_height="48dp"
-                android:layout_marginTop="8dp"
+                android:layout_height="46dp"
+                android:layout_marginTop="6dp"
                 android:max="9"
                 android:progress="4"
                 android:progressTint="@color/accent_green"
@@ -299,8 +476,8 @@
         <Button
             android:id="@+id/btnDisconnect"
             android:layout_width="match_parent"
-            android:layout_height="96dp"
-            android:layout_marginTop="24dp"
+            android:layout_height="88dp"
+            android:layout_marginTop="18dp"
             android:background="@drawable/bg_btn_red"
             android:stateListAnimator="@null"
             android:text="@string/btn_disconnect"

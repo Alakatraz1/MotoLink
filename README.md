@@ -1,33 +1,34 @@
 # MotoLink
 
-Ultra-low-battery, zero-bloat, offline Android rider-to-pillion intercom (Android 11–15 / API 30–35).
+Ultra-low-battery, zero-bloat, offline Android intercom — **Pillion (1-on-1)** and **Group Mesh (multi-bike relay)** (Android 11–15 / API 30–35).
 
 - **No Internet, No Cloud, No WebRTC, No Accounts, No Analytics.**
-- **End-to-End Encrypted (Zero Overhead):** Ephemeral **X25519** key exchange during the UDP handshake + **XChaCha20-Poly1305** AEAD with sliding replay-window protection (vendored Monocypher 4.0.2) on every audio and keepalive packet.
-- **Native C++20 Hot Path:** Oboe (`AAudio`, `PowerSaving` mode) + lock-free SPSC ring buffer + 250 Hz wind-cut HPF & adaptive VAD + 60 ms Opus VOIP (16 kbps, DTX on, FEC off, complexity 3) + `eventfd`-backed POSIX UDP sockets with a 2-packet adaptive jitter buffer.
-- **Aggressive Silence Suppression & True Mute:** Stops UDP audio transmission completely when nobody is speaking (encrypted keepalive every 2,500 ms), stops the mic capture stream while muted, sleeps RX with zero idle wakeups, and pauses idle speaker/wired output while keeping Bluetooth SCO continuously active.
-- **5 GHz Radio Preference:** Requests 5 GHz Wi-Fi Direct (`GROUP_OWNER_BAND_5GHZ`) to avoid 2.4 GHz collisions with Bluetooth headsets, with automatic fallback + Hotspot/LAN UDP broadcast mode for OEMs (Vivo, Redmi/Xiaomi, Realme, Samsung, OnePlus, Motorola, Pixel).
-- **AMOLED Zero-GPU Riding UI:** Pure `#000000` background, giant glove-friendly buttons, zero animations, zero waveforms, zero decibel meters.
+- **Two Ride Modes:** **Pillion Mode** (1-on-1) and **Group Mode** (up to 8 riders, 4 concurrent talkers mixed in C++20).
+- **Named Channels & 4-Digit PIN Auth:** Host advertises a named channel with a random 4-digit PIN (BLE + LAN UDP beacons). Joiners pick a channel by name and authenticate with X25519 + BLAKE2b proofs (zero plaintext PIN, rate-limited host queue).
+- **High-Range Multi-Hop Relay (`Host ↔ R2 ↔ R3 ↔ R4`):** Hybrid 5 GHz Wi-Fi Direct star + BLE L2CAP CoC relay bridges routed natively in C++20 with TTL, hop count, and loop deduplication. Zero re-encoding, end-to-end encrypted (`XChaCha20-Poly1305`, vendored Monocypher 4.0.2).
+- **Auto-Rejoin + Host Failover & Restoration:** Out-of-range riders auto-rejoin via stored group token without re-entering PIN; if the Host vanishes (>10 s), an Interim Host is elected seamlessly and leadership returns automatically when the Original Host comes back.
+- **Native C++20 Hot Path:** Oboe (`AAudio`, `PowerSaving` mode) + lock-free SPSC ring buffer + 250 Hz wind-cut HPF & adaptive VAD + 60 ms Opus VOIP (16 kbps, DTX on, FEC off, complexity 3) + `eventfd` zero-wakeup RX loop.
+- **Rock-Solid Bluetooth & Battery:** Stops mic capture on mute, pauses idle speaker/wired output while keeping BT SCO continuously alive, and uses pure `#000000` AMOLED UI with zero animations.
 
 ## Direct APK Download
 
-Download and sideload the pre-built APK directly onto two Android 11–15 phones (`arm64-v8a` + `armeabi-v7a`):
+Download and sideload the pre-built APK directly onto Android 11–15 phones (`arm64-v8a` + `armeabi-v7a`):
 
-- **Direct link (`releases/`):** [MotoLink-v1.1.0.apk](https://github.com/Alakatraz1/MotoLink/raw/main/releases/MotoLink-v1.1.0.apk)
+- **Direct link (`releases/`):** [MotoLink-v2.0.0.apk](https://github.com/Alakatraz1/MotoLink/raw/main/releases/MotoLink-v2.0.0.apk)
 - **Browse folder:** [releases/](releases/) (install guide included)
 - **GitHub Releases:** [Latest Release](https://github.com/Alakatraz1/MotoLink/releases/latest)
 
 ## Project Layout
 
 ```
-app/src/main/cpp/               Native C++20 audio, VAD, Opus, jitter buffer & UDP engine
+app/src/main/cpp/               Native C++20 audio, VAD, Opus, mixer, mesh router & Group E2EE
 app/src/main/java/com/motolink/intercom/
   audio/                        JNI bridge & Bluetooth LE/SCO router + HW NS/AEC
-  model/                        UI/connection state models
-  network/                      5 GHz Wi-Fi Direct + Hotspot LAN broadcast discovery
+  model/                        UI, channel, member & mesh state models
+  network/                      Group auth, BLE/LAN beacons, L2CAP relay, Wi-Fi Direct & session controller
   service/                      ForegroundService (microphone|connectedDevice) & WakeLock
   util/                         Android 11–15 permissions & battery killer helper
-tests/                          Standalone host C++20 unit tests
+tests/                          Standalone host C++20 unit tests (12/12 passing)
 ```
 
 ## Build

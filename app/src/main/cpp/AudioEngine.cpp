@@ -49,7 +49,19 @@ void AudioEngine::StreamErrorCallback::onErrorAfterClose(
 }
 
 AudioEngine::AudioEngine()
-    : inputCallback_(*this), outputCallback_(*this), errorCallback_(*this) {}
+    : inputCallback_(*this), outputCallback_(*this), errorCallback_(*this) {
+    meshTransport_.setRelaySendCallback(
+        [this](int32_t linkId, const uint8_t* data, size_t len) {
+            RelayTxCallback cb;
+            {
+                std::lock_guard<std::mutex> lock(callbackMutex_);
+                cb = relayTxCallback_;
+            }
+            if (cb && data != nullptr && len > 0) {
+                cb(linkId, data, len);
+            }
+        });
+}
 
 AudioEngine::~AudioEngine() {
     stop();
@@ -60,50 +72,57 @@ void AudioEngine::setSessionReopenedCallback(SessionReopenedCallback cb) {
     sessionReopenedCallback_ = std::move(cb);
 }
 
-bool AudioEngine::start(const std::string& peerIp,
-                        uint16_t port,
-                        float vadThreshold,
-                        const uint8_t* localSecret,
-                        const uint8_t* localPublic,
-                        const uint8_t* peerPublic,
-                        bool isBluetoothRoute) {
+void AudioEngine::setRelayTxCallback(RelayTxCallback cb) {
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    relayTxCallback_ = std::move(cb);
+}
+
+void AudioEngine::setControlPacketCallback(ControlPacketCallback cb) {
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    controlPacketCallback_ = std::move(cb);
+}
+
+bool AudioEngine::startGroup(uint16_t bindPort,
+                             float vadThreshold,
+                             const uint8_t groupMasterKey[kCryptoKeyBytes],
+                             uint16_t localNodeId,
+                             bool relayEnabled,
+                             uint8_t defaultTtl,
+                             bool isBluetoothRoute) {
     stop();
+
+    if (groupMasterKey == nullptr || localNodeId == 0) {
+        return false;
+    }
 
     vad_.reset();
     vad_.setThreshold(vadThreshold);
     captureRing_.clear();
     playbackRing_.clear();
-    {
-        std::lock_guard<std::mutex> lock(jitterMutex_);
-        jitterBuffer_.reset();
-    }
-
     isBluetoothRoute_.store(isBluetoothRoute, std::memory_order_release);
     muteChanged_.store(false, std::memory_order_release);
     outputWakeRequested_.store(false, std::memory_order_release);
+    ctrlSeq_.store(0, std::memory_order_release);
 
     if (!opus_.init(kSampleRate, kChannels, kOpusBitrate)) {
-        __android_log_print(ANDROID_LOG_ERROR, kTag, "Failed to initialize Opus codec");
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "Failed to initialize Opus encoder");
         return false;
     }
 
-    if (!transport_.open(peerIp, port)) {
-        __android_log_print(ANDROID_LOG_ERROR,
-                            kTag,
-                            "Failed to open UDP transport to %s:%u",
-                            peerIp.c_str(),
-                            static_cast<unsigned>(port));
+    if (!mixer_.init(kSampleRate, kChannels)) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "Failed to initialize MultiSpeakerMixer");
         opus_.release();
         return false;
     }
 
-    if (localSecret != nullptr && localPublic != nullptr && peerPublic != nullptr) {
-        if (!transport_.enableEncryption(localSecret, localPublic, peerPublic)) {
-            __android_log_print(ANDROID_LOG_ERROR, kTag, "Failed to initialize E2EE session");
-            transport_.close();
-            opus_.release();
-            return false;
-        }
+    if (!meshTransport_.open(bindPort, groupMasterKey, localNodeId, relayEnabled, defaultTtl)) {
+        __android_log_print(ANDROID_LOG_ERROR,
+                            kTag,
+                            "Failed to open MeshTransport on port %u",
+                            static_cast<unsigned>(bindPort));
+        mixer_.release();
+        opus_.release();
+        return false;
     }
 
     {
@@ -111,7 +130,8 @@ bool AudioEngine::start(const std::string& peerIp,
         if (!openStreamsLocked()) {
             __android_log_print(ANDROID_LOG_ERROR, kTag, "Failed to open Oboe audio streams");
             closeStreamsLocked();
-            transport_.close();
+            meshTransport_.close();
+            mixer_.release();
             opus_.release();
             return false;
         }
@@ -125,12 +145,12 @@ bool AudioEngine::start(const std::string& peerIp,
 
     __android_log_print(ANDROID_LOG_INFO,
                         kTag,
-                        "Engine started -> %s:%u (session=%d, vad=%.4f, e2ee=%d, bt=%d)",
-                        peerIp.c_str(),
-                        static_cast<unsigned>(port),
+                        "Mesh engine started (port=%u, node=%u, relay=%d, ttl=%u, session=%d, bt=%d)",
+                        static_cast<unsigned>(bindPort),
+                        static_cast<unsigned>(localNodeId),
+                        relayEnabled ? 1 : 0,
+                        static_cast<unsigned>(defaultTtl),
                         inputSessionId_.load(std::memory_order_relaxed),
-                        vadThreshold,
-                        transport_.isEncrypted() ? 1 : 0,
                         isBluetoothRoute ? 1 : 0);
     return true;
 }
@@ -138,7 +158,7 @@ bool AudioEngine::start(const std::string& peerIp,
 void AudioEngine::stop() {
     const bool wasRunning = running_.exchange(false, std::memory_order_acq_rel);
     // Wake pollReceive(-1) cleanly BEFORE joining rxThread_ to avoid fd-reuse races.
-    transport_.signalStop();
+    meshTransport_.signalStop();
 
     if (rxThread_.joinable()) {
         rxThread_.join();
@@ -147,13 +167,14 @@ void AudioEngine::stop() {
         codecThread_.join();
     }
 
-    transport_.close();
+    meshTransport_.close();
 
     {
         std::lock_guard<std::mutex> lock(streamMutex_);
         closeStreamsLocked();
     }
 
+    mixer_.release();
     opus_.release();
     captureRing_.clear();
     playbackRing_.clear();
@@ -163,7 +184,7 @@ void AudioEngine::stop() {
     outputWakeRequested_.store(false, std::memory_order_release);
 
     if (wasRunning) {
-        __android_log_print(ANDROID_LOG_INFO, kTag, "Engine stopped cleanly");
+        __android_log_print(ANDROID_LOG_INFO, kTag, "Mesh engine stopped cleanly");
     }
 }
 
@@ -183,6 +204,38 @@ void AudioEngine::setBluetoothRoute(bool isBluetooth) noexcept {
     if (isBluetooth) {
         outputWakeRequested_.store(true, std::memory_order_release);
     }
+}
+
+bool AudioEngine::addUdpPeer(const std::string& ip, uint16_t port) noexcept {
+    return meshTransport_.addUdpPeer(ip, port);
+}
+
+void AudioEngine::removeUdpPeer(const std::string& ip) noexcept {
+    meshTransport_.removeUdpPeer(ip);
+}
+
+void AudioEngine::clearUdpPeers() noexcept {
+    meshTransport_.clearUdpPeers();
+}
+
+bool AudioEngine::addRelayLink(int32_t linkId) noexcept {
+    return meshTransport_.addRelayLink(linkId);
+}
+
+void AudioEngine::removeRelayLink(int32_t linkId) noexcept {
+    meshTransport_.removeRelayLink(linkId);
+}
+
+void AudioEngine::injectRelayPacket(int32_t linkId, const uint8_t* data, size_t len) noexcept {
+    meshTransport_.injectRelayPacket(linkId, data, len);
+}
+
+bool AudioEngine::sendControlPacket(const uint8_t* data, size_t len) noexcept {
+    if (!running_.load(std::memory_order_acquire) || data == nullptr || len == 0) {
+        return false;
+    }
+    const auto seq = static_cast<uint16_t>(ctrlSeq_.fetch_add(1, std::memory_order_relaxed));
+    return meshTransport_.sendControl(seq, data, len);
 }
 
 int32_t AudioEngine::restartStreams() {
@@ -312,24 +365,25 @@ void AudioEngine::closeStreamsLocked() {
 }
 
 void AudioEngine::rxLoop() {
-    std::array<uint8_t, kMaxOpusBytes> payload{};
+    MeshRouter::DecodedPacket pkt{};
     while (running_.load(std::memory_order_acquire)) {
-        uint8_t type = 0;
-        uint16_t seq = 0;
-        uint32_t timestamp = 0;
-        size_t payloadLen = 0;
-
-        // Zero-wakeup sleep: blocks indefinitely until a UDP packet or signalStop() arrives.
-        if (!transport_.pollReceive(
-                -1, &type, &seq, &timestamp, payload.data(), payload.size(), &payloadLen)) {
+        // Zero-wakeup sleep: blocks indefinitely until UDP, relay injection, or signalStop().
+        if (!meshTransport_.pollReceive(-1, &pkt)) {
             continue;
         }
 
-        if (type == kPacketAudio && payloadLen > 0) {
-            std::lock_guard<std::mutex> lock(jitterMutex_);
-            jitterBuffer_.push(seq, payload.data(), payloadLen);
+        if (pkt.type == kPacketMeshAudio && pkt.payloadLen > 0) {
+            mixer_.pushPacket(pkt.originNodeId, pkt.seq, pkt.payload.data(), pkt.payloadLen);
+        } else if (pkt.type == kPacketMeshControl && pkt.payloadLen > 0) {
+            ControlPacketCallback cb;
+            {
+                std::lock_guard<std::mutex> lock(callbackMutex_);
+                cb = controlPacketCallback_;
+            }
+            if (cb) {
+                cb(pkt.originNodeId, pkt.hopCount, pkt.payload.data(), pkt.payloadLen);
+            }
         }
-        // Keepalives are intentionally consumed silently to keep NAT/Wi-Fi link alive.
     }
 }
 
@@ -339,7 +393,6 @@ void AudioEngine::codecLoop() {
     std::array<int16_t, kFrameSamples> txPcm{};
     std::array<int16_t, kFrameSamples> rxPcm{};
     std::array<uint8_t, kMaxOpusBytes> encoded{};
-    std::array<uint8_t, kMaxOpusBytes> rxPacket{};
 
     uint16_t txSeq = 0;
     uint32_t txTimestamp = 0;
@@ -384,7 +437,7 @@ void AudioEngine::codecLoop() {
         }
 
         // True hardware mute: stop capture stream when muted so mic ADC & DSP sleep.
-        // Output stream stays untouched so rider keeps hearing pillion and BT SCO stays locked.
+        // Output stream stays untouched so rider keeps hearing group and BT SCO stays locked.
         if (muteChanged_.exchange(false, std::memory_order_acq_rel)) {
             const bool nowMuted = muted_.load(std::memory_order_acquire);
             std::lock_guard<std::mutex> lock(streamMutex_);
@@ -418,8 +471,8 @@ void AudioEngine::codecLoop() {
                         static_cast<int>(encoded.size()));
                     // With DTX enabled, suppress Opus TOC-only comfort frames (<= 2 bytes)
                     if (bytes > 2) {
-                        transport_.sendAudio(txSeq++, txTimestamp, encoded.data(),
-                                             static_cast<size_t>(bytes));
+                        meshTransport_.sendAudio(txSeq++, txTimestamp, encoded.data(),
+                                                 static_cast<size_t>(bytes));
                         lastTxTime = clock::now();
                     }
                 }
@@ -437,11 +490,11 @@ void AudioEngine::codecLoop() {
         const auto elapsedMs =
             std::chrono::duration_cast<std::chrono::milliseconds>(now - lastTxTime).count();
         if (elapsedMs >= kKeepaliveIntervalMs) {
-            transport_.sendKeepalive(txSeq++);
+            meshTransport_.sendKeepalive(txSeq++);
             lastTxTime = now;
         }
 
-        // --- RX Playback Path: 1 frame every 60 ms tick ---
+        // --- RX Playback Path: mix up to 4 concurrent talkers every 60 ms tick ---
         const bool isBt = isBluetoothRoute_.load(std::memory_order_acquire);
         if (outputWakeRequested_.exchange(false, std::memory_order_acq_rel) || isBt) {
             if (outputPaused) {
@@ -450,32 +503,12 @@ void AudioEngine::codecLoop() {
             }
         }
 
-        JitterBuffer::PopResult popResult;
-        size_t rxLen = 0;
-        {
-            std::lock_guard<std::mutex> lock(jitterMutex_);
-            popResult = jitterBuffer_.pop(rxPacket.data(), rxPacket.size(), &rxLen);
-        }
-
-        if (popResult == JitterBuffer::PopResult::Packet && rxLen > 0) {
+        if (mixer_.renderFrame(rxPcm.data())) {
             silentPlaybackFrames = 0;
             resumeOutputIfPaused();
-            const int decoded = opus_.decode(
-                rxPacket.data(), static_cast<int>(rxLen), rxPcm.data(),
-                static_cast<int>(kFrameSamples));
-            if (decoded > 0) {
-                playbackRing_.write(rxPcm.data(), static_cast<size_t>(decoded));
-            }
-        } else if (popResult == JitterBuffer::PopResult::Plc) {
-            silentPlaybackFrames = 0;
-            resumeOutputIfPaused();
-            const int decoded = opus_.decodePlc(rxPcm.data(), static_cast<int>(kFrameSamples));
-            if (decoded > 0) {
-                playbackRing_.write(rxPcm.data(), static_cast<size_t>(decoded));
-            }
+            playbackRing_.write(rxPcm.data(), kFrameSamples);
         } else {
-            // On PopResult::Silence: skip decode entirely.
-            // Pause output stream ONLY on non-Bluetooth routes so BT headsets stay continuously connected.
+            // Pause output stream ONLY on non-Bluetooth routes so BT headsets never disconnect/beep.
             if (!isBt) {
                 ++silentPlaybackFrames;
                 if (silentPlaybackFrames >= kIdleOutputPauseFrames &&

@@ -1,0 +1,418 @@
+package com.motolink.intercom.network
+
+import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.wifi.WifiManager
+import android.net.wifi.WpsInfo
+import android.net.wifi.p2p.WifiP2pConfig
+import android.net.wifi.p2p.WifiP2pDevice
+import android.net.wifi.p2p.WifiP2pGroup
+import android.net.wifi.p2p.WifiP2pInfo
+import android.net.wifi.p2p.WifiP2pManager
+import android.os.Build
+import android.os.Looper
+import android.util.Log
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+
+/**
+ * Reusable Wi-Fi Direct helper preserving all OEM reliability fixes (MIUI/HyperOS, Vivo,
+ * Realme, Samsung, OnePlus, Motorola, Pixel):
+ * - Removes stale group + 500 ms settle before createGroup/connect.
+ * - Prefers 5 GHz (avoids 2.4 GHz Bluetooth collision) with AUTO and legacy fallback.
+ * - Uses Android 10+ direct SSID/passphrase join (zero WPS popup, never grabs random strangers).
+ * - Polls requestConnectionInfo() because OEM ROMs sometimes drop connection-changed broadcasts.
+ * - Never acquires WIFI_MODE_FULL_HIGH_PERF locks.
+ */
+class WifiDirectGroupHelper(
+    private val context: Context,
+    private val scope: CoroutineScope
+) {
+    private val appContext = context.applicationContext
+    private val wifiManager: WifiManager? =
+        appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    private val wifiP2pManager: WifiP2pManager? =
+        appContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
+
+    private var channel: WifiP2pManager.Channel? = null
+    private var receiverRegistered = false
+    private var pollJob: Job? = null
+    private var onGoIpCallback: ((String) -> Unit)? = null
+
+    private val p2pReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            val mgr = wifiP2pManager ?: return
+            val ch = channel ?: return
+            if (intent?.action == WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION) {
+                mgr.requestConnectionInfo(ch) { info ->
+                    val goIp = info?.groupOwnerAddress?.hostAddress
+                    if (info != null && info.groupFormed && !info.isGroupOwner && !goIp.isNullOrBlank()) {
+                        onGoIpCallback?.invoke(goIp)
+                    }
+                }
+            }
+        }
+    }
+
+    fun isWifiEnabled(): Boolean = try {
+        wifiManager?.isWifiEnabled ?: true
+    } catch (_: Throwable) {
+        true
+    }
+
+    fun isSupported(): Boolean = wifiP2pManager != null
+
+    data class CreateResult(val success: Boolean, val is5Ghz: Boolean, val reason: Int)
+
+    @SuppressLint("MissingPermission")
+    suspend fun createHostGroup(
+        ssid: String,
+        passphrase: String,
+        prefer5Ghz: Boolean = true
+    ): CreateResult {
+        val mgr = wifiP2pManager ?: return CreateResult(false, false, WifiP2pManager.ERROR)
+        val ch = ensureChannel(mgr)
+        removeStaleGroupIfPresent(mgr, ch)
+
+        var lastReason = WifiP2pManager.ERROR
+
+        if (prefer5Ghz) {
+            val cfg5 = buildConfig(ssid, passphrase, use5Ghz = true)
+            if (cfg5 != null) {
+                for (attempt in 1..3) {
+                    val reason = createGroupSuspend(mgr, ch, cfg5)
+                    Log.i(TAG, "5 GHz createGroup attempt $attempt -> ${reasonText(reason)}")
+                    if (reason == ACTION_OK) return CreateResult(true, is5Ghz = true, ACTION_OK)
+                    lastReason = reason
+                    if (reason != WifiP2pManager.BUSY && reason != WifiP2pManager.ERROR) break
+                    delay(550L)
+                }
+            }
+        }
+
+        val cfgAuto = buildConfig(ssid, passphrase, use5Ghz = false)
+        if (cfgAuto != null) {
+            for (attempt in 1..2) {
+                val reason = createGroupSuspend(mgr, ch, cfgAuto)
+                Log.i(TAG, "Auto-band createGroup attempt $attempt -> ${reasonText(reason)}")
+                if (reason == ACTION_OK) return CreateResult(true, is5Ghz = false, ACTION_OK)
+                lastReason = reason
+                delay(550L)
+            }
+        }
+
+        val legacyReason = createGroupSuspend(mgr, ch, null)
+        Log.i(TAG, "Legacy createGroup -> ${reasonText(legacyReason)}")
+        return CreateResult(legacyReason == ACTION_OK, is5Ghz = false, legacyReason)
+    }
+
+    @SuppressLint("MissingPermission")
+    suspend fun connectToHost(
+        ssid: String,
+        passphrase: String,
+        timeoutMs: Long = 12_000L,
+        onStatus: (String) -> Unit
+    ): String? {
+        val mgr = wifiP2pManager ?: return null
+        val ch = ensureChannel(mgr)
+        registerReceiver()
+
+        var resolvedIp: String? = null
+        onGoIpCallback = { ip -> resolvedIp = ip }
+
+        // Reuse existing group if already connected
+        val existing = requestConnectionInfoSuspend(mgr, ch)
+        if (existing != null && existing.groupFormed && !existing.isGroupOwner) {
+            val existingIp = existing.groupOwnerAddress?.hostAddress
+            if (!existingIp.isNullOrBlank()) return existingIp
+        }
+
+        removeStaleGroupIfPresent(mgr, ch)
+
+        pollJob?.cancel()
+        pollJob = scope.launch(Dispatchers.Main.immediate) {
+            while (isActive && resolvedIp == null) {
+                delay(500L)
+                val info = requestConnectionInfoSuspend(mgr, ch)
+                val goIp = info?.groupOwnerAddress?.hostAddress
+                if (info != null && info.groupFormed && !info.isGroupOwner && !goIp.isNullOrBlank()) {
+                    resolvedIp = goIp
+                }
+            }
+        }
+
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var attempt = 0
+        try {
+            while (resolvedIp == null && System.currentTimeMillis() < deadline) {
+                attempt++
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && attempt <= 2) {
+                    val cfg = buildJoinConfig(ssid, passphrase)
+                    if (cfg != null) {
+                        onStatus("Joining Wi-Fi Direct group (attempt $attempt)…")
+                        val reason = connectSuspend(mgr, ch, cfg)
+                        Log.i(TAG, "Direct SSID connect attempt $attempt -> ${reasonText(reason)}")
+                        if (reason == ACTION_OK) {
+                            waitForIp(deadline) { resolvedIp }
+                            if (resolvedIp != null) return resolvedIp
+                            continue
+                        }
+                        if (reason == WifiP2pManager.BUSY) {
+                            delay(650L)
+                            continue
+                        }
+                    }
+                }
+
+                // Fallback peer discovery matching MotoLink / target SSID
+                onStatus("Scanning nearby Wi-Fi Direct host…")
+                val disc = discoverPeersSuspend(mgr, ch)
+                if (disc == ACTION_OK) {
+                    delay(900L)
+                    val target = findTargetPeerSuspend(mgr, ch, ssid)
+                    if (target != null) {
+                        val cfg = WifiP2pConfig().apply {
+                            deviceAddress = target.deviceAddress
+                            wps.setup = WpsInfo.PBC
+                            groupOwnerIntent = 0
+                        }
+                        connectSuspend(mgr, ch, cfg)
+                    }
+                }
+                waitForIp((System.currentTimeMillis() + 3000L).coerceAtMost(deadline)) { resolvedIp }
+            }
+        } finally {
+            pollJob?.cancel()
+            pollJob = null
+            onGoIpCallback = null
+        }
+        return resolvedIp
+    }
+
+    @SuppressLint("MissingPermission")
+    fun teardown() {
+        pollJob?.cancel()
+        pollJob = null
+        onGoIpCallback = null
+
+        val mgr = wifiP2pManager
+        val ch = channel
+        channel = null
+
+        if (mgr != null && ch != null) {
+            runCatching { mgr.stopPeerDiscovery(ch, null) }
+            runCatching { mgr.cancelConnect(ch, null) }
+            runCatching { mgr.removeGroup(ch, null) }
+            scope.launch(Dispatchers.Main.immediate) {
+                delay(200L)
+                runCatching { ch.close() }
+            }
+        }
+
+        if (receiverRegistered) {
+            runCatching { appContext.unregisterReceiver(p2pReceiver) }
+            receiverRegistered = false
+        }
+    }
+
+    private suspend fun waitForIp(deadlineMs: Long, getIp: () -> String?) {
+        while (getIp() == null && System.currentTimeMillis() < deadlineMs) {
+            delay(200L)
+        }
+    }
+
+    private fun ensureChannel(mgr: WifiP2pManager): WifiP2pManager.Channel {
+        channel?.let { return it }
+        return mgr.initialize(appContext, Looper.getMainLooper(), null).also { channel = it }
+    }
+
+    private fun registerReceiver() {
+        if (receiverRegistered) return
+        val filter = IntentFilter(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
+        ContextCompat.registerReceiver(
+            appContext, p2pReceiver, filter, ContextCompat.RECEIVER_EXPORTED
+        )
+        receiverRegistered = true
+    }
+
+    private fun buildConfig(ssid: String, passphrase: String, use5Ghz: Boolean): WifiP2pConfig? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return try {
+            val band = if (use5Ghz) WifiP2pConfig.GROUP_OWNER_BAND_5GHZ
+            else WifiP2pConfig.GROUP_OWNER_BAND_AUTO
+            WifiP2pConfig.Builder()
+                .setNetworkName(ssid)
+                .setPassphrase(passphrase)
+                .setGroupOperatingBand(band)
+                .build()
+        } catch (t: Throwable) {
+            Log.w(TAG, "WifiP2pConfig build failed", t)
+            null
+        }
+    }
+
+    private fun buildJoinConfig(ssid: String, passphrase: String): WifiP2pConfig? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return try {
+            WifiP2pConfig.Builder()
+                .setNetworkName(ssid)
+                .setPassphrase(passphrase)
+                .build()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun removeStaleGroupIfPresent(mgr: WifiP2pManager, ch: WifiP2pManager.Channel) {
+        val group = requestGroupInfoSuspend(mgr, ch) ?: return
+        Log.i(TAG, "Removing stale P2P group: ${group.networkName}")
+        removeGroupSuspend(mgr, ch)
+        delay(500L)
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun createGroupSuspend(
+        mgr: WifiP2pManager,
+        ch: WifiP2pManager.Channel,
+        config: WifiP2pConfig?
+    ): Int = withTimeoutOrNull(4500L) {
+        suspendCancellableCoroutine { cont ->
+            val listener = object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    if (cont.isActive) cont.resume(ACTION_OK)
+                }
+
+                override fun onFailure(reason: Int) {
+                    if (cont.isActive) cont.resume(reason)
+                }
+            }
+            if (config != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                mgr.createGroup(ch, config, listener)
+            } else {
+                mgr.createGroup(ch, listener)
+            }
+        }
+    } ?: WifiP2pManager.ERROR
+
+    @SuppressLint("MissingPermission")
+    private suspend fun connectSuspend(
+        mgr: WifiP2pManager,
+        ch: WifiP2pManager.Channel,
+        config: WifiP2pConfig
+    ): Int = withTimeoutOrNull(4500L) {
+        suspendCancellableCoroutine { cont ->
+            mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    if (cont.isActive) cont.resume(ACTION_OK)
+                }
+
+                override fun onFailure(reason: Int) {
+                    if (cont.isActive) cont.resume(reason)
+                }
+            })
+        }
+    } ?: WifiP2pManager.ERROR
+
+    @SuppressLint("MissingPermission")
+    private suspend fun discoverPeersSuspend(
+        mgr: WifiP2pManager,
+        ch: WifiP2pManager.Channel
+    ): Int = withTimeoutOrNull(3000L) {
+        suspendCancellableCoroutine { cont ->
+            mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    if (cont.isActive) cont.resume(ACTION_OK)
+                }
+
+                override fun onFailure(reason: Int) {
+                    if (cont.isActive) cont.resume(reason)
+                }
+            })
+        }
+    } ?: WifiP2pManager.ERROR
+
+    @SuppressLint("MissingPermission")
+    private suspend fun findTargetPeerSuspend(
+        mgr: WifiP2pManager,
+        ch: WifiP2pManager.Channel,
+        ssid: String
+    ): WifiP2pDevice? = withTimeoutOrNull(2000L) {
+        suspendCancellableCoroutine { cont ->
+            mgr.requestPeers(ch) { peers ->
+                val list = peers.deviceList
+                val match = list.firstOrNull {
+                    it.deviceName.contains(ssid, ignoreCase = true) ||
+                        it.deviceName.contains("DIRECT-ML", ignoreCase = true) ||
+                        it.deviceName.contains("MotoLink", ignoreCase = true)
+                } ?: list.firstOrNull { it.isGroupOwner }
+                if (cont.isActive) cont.resume(match)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun removeGroupSuspend(mgr: WifiP2pManager, ch: WifiP2pManager.Channel) {
+        withTimeoutOrNull(3000L) {
+            suspendCancellableCoroutine { cont ->
+                mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        if (cont.isActive) cont.resume(Unit)
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        if (cont.isActive) cont.resume(Unit)
+                    }
+                })
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun requestGroupInfoSuspend(
+        mgr: WifiP2pManager,
+        ch: WifiP2pManager.Channel
+    ): WifiP2pGroup? = withTimeoutOrNull(2000L) {
+        suspendCancellableCoroutine { cont ->
+            mgr.requestGroupInfo(ch) { group ->
+                if (cont.isActive) cont.resume(group)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun requestConnectionInfoSuspend(
+        mgr: WifiP2pManager,
+        ch: WifiP2pManager.Channel
+    ): WifiP2pInfo? = withTimeoutOrNull(2000L) {
+        suspendCancellableCoroutine { cont ->
+            mgr.requestConnectionInfo(ch) { info ->
+                if (cont.isActive) cont.resume(info)
+            }
+        }
+    }
+
+    fun reasonText(reason: Int): String = when (reason) {
+        ACTION_OK -> "OK"
+        WifiP2pManager.BUSY -> "BUSY"
+        WifiP2pManager.P2P_UNSUPPORTED -> "UNSUPPORTED"
+        WifiP2pManager.NO_SERVICE_REQUESTS -> "NO_SERVICE_REQUESTS"
+        else -> "ERROR($reason)"
+    }
+
+    companion object {
+        private const val TAG = "MotoLinkWifiP2p"
+        const val ACTION_OK = 0
+    }
+}
