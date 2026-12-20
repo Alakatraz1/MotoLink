@@ -83,6 +83,7 @@ private:
     std::atomic<bool> stopping_{false};
 
     MeshRouter router_;
+    std::mutex relayCbMutex_;
     MeshRouter::RelaySendFn relaySendFn_;
 
     std::mutex relayRxMutex_;

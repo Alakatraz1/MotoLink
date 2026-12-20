@@ -15,12 +15,17 @@ MeshTransport::~MeshTransport() {
 }
 
 void MeshTransport::setRelaySendCallback(MeshRouter::RelaySendFn relaySend) {
-    relaySendFn_ = std::move(relaySend);
+    MeshRouter::RelaySendFn copy;
+    {
+        std::lock_guard<std::mutex> lock(relayCbMutex_);
+        relaySendFn_ = std::move(relaySend);
+        copy = relaySendFn_;
+    }
     router_.setSendCallbacks(
         [this](const sockaddr_in& dst, const uint8_t* data, size_t len) {
             sendUdpRaw(dst, data, len);
         },
-        relaySendFn_);
+        std::move(copy));
 }
 
 bool MeshTransport::open(uint16_t bindPort,
@@ -73,11 +78,16 @@ bool MeshTransport::open(uint16_t bindPort,
         relayRxCount_ = 0;
     }
 
+    MeshRouter::RelaySendFn relayCopy;
+    {
+        std::lock_guard<std::mutex> lock(relayCbMutex_);
+        relayCopy = relaySendFn_;
+    }
     router_.setSendCallbacks(
         [this](const sockaddr_in& dst, const uint8_t* data, size_t len) {
             sendUdpRaw(dst, data, len);
         },
-        relaySendFn_);
+        std::move(relayCopy));
     sockFd_.store(fd, std::memory_order_release);
     wakeFd_.store(efd, std::memory_order_release);
     return true;

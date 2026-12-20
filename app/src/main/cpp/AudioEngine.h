@@ -115,11 +115,13 @@ private:
 
     bool openStreamsLocked();
     void closeStreamsLocked();
+    void stopLocked();
     void rxLoop();
     void codecLoop();
 
     static constexpr size_t kRingCapacity = 8192;  // ~512 ms @ 16 kHz mono
 
+    std::mutex lifecycleMutex_;
     LockFreeRingBuffer<int16_t, kRingCapacity> captureRing_;
     LockFreeRingBuffer<int16_t, kRingCapacity> playbackRing_;
 

@@ -30,7 +30,6 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -106,7 +105,6 @@ class GroupSessionController(
     private val sessionGen = AtomicLong(0L)
     private val authMutex = Mutex()
     private val rateLimiter = GroupAuthProtocol.AuthRateLimiter()
-    private val nextNodeIdAlloc = AtomicInteger(2)
 
     @Volatile
     private var creds: GroupCredentials? = null
@@ -143,12 +141,43 @@ class GroupSessionController(
     private var beaconTxJob: Job? = null
     private var controlLoopJob: Job? = null
     private var actionJob: Job? = null
+    private var rejoinJob: Job? = null
     private var hostSecretKey: ByteArray? = null
     private var hostPublicKey: ByteArray? = null
 
     init {
         NativeAudioBridge.onNativeControlPacketListener = { originNodeId, hopCount, data ->
-            handleMeshControlPacket(originNodeId, hopCount, data)
+            val gen = sessionGen.get()
+            val copy = data.copyOf()
+            scope.launch(Dispatchers.Main.immediate) {
+                if (gen == sessionGen.get()) {
+                    handleMeshControlPacket(originNodeId, hopCount, copy)
+                }
+            }
+        }
+    }
+
+    /** Called by IntercomService once native MeshTransport is fully open and ready for links. */
+    fun onAudioEngineReady() {
+        val c = creds ?: return
+        if (!engineStarted) return
+        for (m in members.values) {
+            if (m.nodeId == c.localNodeId) continue
+            m.ipAddress?.let { NativeAudioBridge.addUdpPeer(it, AUDIO_PORT) }
+            m.relayLinkId?.let { if (it > 0) NativeAudioBridge.addRelayLink(it) }
+        }
+        if (c.rideMode == RideMode.GROUP) {
+            if (localRole == NodeRole.ORIGINAL_HOST || localRole == NodeRole.INTERIM_HOST) {
+                val pkt = GroupAuthProtocol.encodeHeartbeatRoster(
+                    currentHostId = currentHostId,
+                    originalHostId = c.originalHostId,
+                    epoch = epoch,
+                    members = snapshotMembers()
+                )
+                NativeAudioBridge.sendControlPacket(pkt)
+            } else {
+                sendMemberHello()
+            }
         }
     }
 
@@ -197,7 +226,6 @@ class GroupSessionController(
         currentHostId = 1
         epoch = 1
         localHopCount = 0
-        nextNodeIdAlloc.set(2)
         engineStarted = false
         isReconnecting = false
         members.clear()
@@ -420,6 +448,8 @@ class GroupSessionController(
             }
 
             // Authenticated! Save group credentials for auto-rejoin & failover.
+            val isReturningOriginalHost = rejoinCreds != null &&
+                grant.assignedNodeId == grant.originalHostId
             val newCreds = GroupCredentials(
                 groupId = grant.groupId,
                 rideMode = grant.rideMode,
@@ -431,10 +461,10 @@ class GroupSessionController(
                 originalHostId = grant.originalHostId
             )
             creds = newCreds
-            localRole = NodeRole.MEMBER
-            currentHostId = grant.currentHostId
+            localRole = if (isReturningOriginalHost) NodeRole.ORIGINAL_HOST else NodeRole.MEMBER
+            currentHostId = if (isReturningOriginalHost) grant.originalHostId else grant.currentHostId
             epoch = maxOf(epoch, grant.epoch)
-            localHopCount = (channel.hopCount + 1).coerceAtMost(255)
+            localHopCount = if (isReturningOriginalHost) 0 else (channel.hopCount + 1).coerceAtMost(255)
             lastAnyRxMs = nowMs()
             lastHostHeartbeatMs = nowMs()
             isReconnecting = false
@@ -450,10 +480,22 @@ class GroupSessionController(
             members[grant.assignedNodeId] = TrackedMember(
                 nodeId = grant.assignedNodeId,
                 name = localRiderName,
-                role = NodeRole.MEMBER,
+                role = localRole,
                 hopCount = localHopCount,
                 lastSeenMs = nowMs()
             )
+            // Track upstream peer link so onAudioEngineReady() registers it after MeshTransport opens
+            if (channel.advertiserNodeId > 0 && channel.advertiserNodeId != grant.assignedNodeId) {
+                members[channel.advertiserNodeId] = TrackedMember(
+                    nodeId = channel.advertiserNodeId,
+                    name = channel.channelName,
+                    role = channel.advertiserRole,
+                    hopCount = channel.hopCount,
+                    lastSeenMs = nowMs(),
+                    ipAddress = connectedUdpIp,
+                    relayLinkId = if (connectedRelayLinkId > 0) connectedRelayLinkId else null
+                )
+            }
 
             // Start native mesh engine (or attach new link if auto-rejoining!)
             if (!engineStarted) {
@@ -469,10 +511,9 @@ class GroupSessionController(
                 if (connectedUdpIp != null) {
                     NativeAudioBridge.addUdpPeer(connectedUdpIp, AUDIO_PORT)
                 }
-            }
-
-            if (connectedRelayLinkId > 0) {
-                NativeAudioBridge.addRelayLink(connectedRelayLinkId)
+                if (connectedRelayLinkId > 0) {
+                    NativeAudioBridge.addRelayLink(connectedRelayLinkId)
+                }
             }
 
             // Keep UDP listener running for late joiners/LAN beacons; in Group Mode become a relay!
@@ -486,8 +527,6 @@ class GroupSessionController(
                 beaconManager.stopAll()
             }
 
-            // Announce self immediately so host & other riders learn name/hop
-            sendMemberHello()
             emitSessionInfo()
 
             val msg = if (grant.rideMode == RideMode.GROUP) {
@@ -516,6 +555,8 @@ class GroupSessionController(
         sessionGen.incrementAndGet()
         actionJob?.cancel()
         actionJob = null
+        rejoinJob?.cancel()
+        rejoinJob = null
         udpListenJob?.cancel()
         udpListenJob = null
         beaconTxJob?.cancel()
@@ -670,11 +711,31 @@ class GroupSessionController(
     }
 
     private fun handleRelayLinkClosed(linkId: Int) {
+        pendingRelayAuth.remove(linkId)?.cancel()
         val removed = members.entries.firstOrNull { it.value.relayLinkId == linkId }?.key
         if (removed != null && removed != currentHostId) {
             members.remove(removed)
             emitSessionInfo()
         }
+    }
+
+    private fun allocateUniqueNodeId(c: GroupCredentials): Int {
+        repeat(64) {
+            val raw = NativeAudioBridge.randomBytes(2)
+            val candidate = if (raw != null && raw.size == 2) {
+                (((raw[0].toInt() and 0x7F) shl 8) or (raw[1].toInt() and 0xFF)).coerceIn(2, 32767)
+            } else {
+                (2..32767).random()
+            }
+            if (candidate != c.localNodeId && candidate != c.originalHostId && !members.containsKey(candidate)) {
+                return candidate
+            }
+        }
+        var fallback = 2
+        while (fallback == c.localNodeId || fallback == c.originalHostId || members.containsKey(fallback)) {
+            fallback++
+        }
+        return fallback
     }
 
     private suspend fun processIncomingJoinRequest(
@@ -720,7 +781,7 @@ class GroupSessionController(
             if (members.size >= maxMembers) {
                 return GroupAuthProtocol.encodeJoinDeny(req.groupId, GroupAuthProtocol.DENY_GROUP_FULL)
             }
-            nextNodeIdAlloc.getAndIncrement()
+            allocateUniqueNodeId(c)
         }
 
         rateLimiter.recordSuccess(sourceKey)
@@ -790,7 +851,7 @@ class GroupSessionController(
 
     private fun startControlLoop(gen: Long) {
         if (controlLoopJob?.isActive == true) return
-        controlLoopJob = scope.launch(Dispatchers.Default) {
+        controlLoopJob = scope.launch(Dispatchers.Main.immediate) {
             while (isActive && gen == sessionGen.get()) {
                 delay(CONTROL_INTERVAL_MS)
                 val c = creds ?: break
@@ -867,6 +928,15 @@ class GroupSessionController(
                     GroupAuthProtocol.CTRL_INTERIM_CLAIM, c.localNodeId, epoch
                 )
             )
+            if (c.connectionMode == ConnectionMode.WIFI_DIRECT) {
+                val gen = sessionGen.get()
+                scope.launch(Dispatchers.Main.immediate) {
+                    if (gen != sessionGen.get() || localRole != NodeRole.INTERIM_HOST) return@launch
+                    val ssid = GroupAuthProtocol.wifiDirectSsid(c.groupId)
+                    val pass = GroupAuthProtocol.wifiDirectPassphrase(c.groupId, c.pin)
+                    wifiDirectHelper.createHostGroup(ssid, pass, prefer5Ghz = true)
+                }
+            }
             refreshAdvertising(lowPower = true, psmOverride = relayManager.l2capPsm)
             emitSessionInfo()
             callbacks.onStateChanged(
@@ -991,6 +1061,15 @@ class GroupSessionController(
                     if (c.localNodeId == c.originalHostId) {
                         localRole = NodeRole.ORIGINAL_HOST
                         localHopCount = 0
+                        if (c.connectionMode == ConnectionMode.WIFI_DIRECT) {
+                            val gen = sessionGen.get()
+                            scope.launch(Dispatchers.Main.immediate) {
+                                if (gen != sessionGen.get() || localRole != NodeRole.ORIGINAL_HOST) return@launch
+                                val ssid = GroupAuthProtocol.wifiDirectSsid(c.groupId)
+                                val pass = GroupAuthProtocol.wifiDirectPassphrase(c.groupId, c.pin)
+                                wifiDirectHelper.createHostGroup(ssid, pass, prefer5Ghz = true)
+                            }
+                        }
                         refreshAdvertising(lowPower = true, psmOverride = relayManager.l2capPsm)
                     }
                     emitSessionInfo()
@@ -1014,20 +1093,35 @@ class GroupSessionController(
 
         val c = creds ?: return
         if (!isReconnecting) return
+        if (rejoinJob?.isActive == true) return
         val now = nowMs()
         if (now - lastRejoinAttemptMs < 3500L) return
 
-        val target = list.firstOrNull { it.groupId == c.groupId } ?: return
+        // Prefer BLE_RELAY when the Original Host is reclaiming so it doesn't tear down its own Wi-Fi Direct GO
+        val candidates = list.filter { it.groupId == c.groupId }
+        val target = if (c.localNodeId == c.originalHostId) {
+            candidates.firstOrNull { it.bleDeviceAddress != null && it.bleL2capPsm > 0 }
+                ?.let {
+                    if (it.transportHint == TransportHint.WIFI_DIRECT) {
+                        it.copy(transportHint = TransportHint.BLE_RELAY)
+                    } else it
+                }
+                ?: candidates.firstOrNull()
+        } else {
+            candidates.firstOrNull()
+        } ?: return
+
         lastRejoinAttemptMs = now
         val gen = sessionGen.get()
 
-        scope.launch(Dispatchers.Main.immediate) {
+        rejoinJob = scope.launch(Dispatchers.Main.immediate) {
             val rejoined = performJoinAttempt(
                 gen = gen,
                 channel = target,
                 pin = c.pin,
                 rejoinCreds = c
             )
+            if (gen != sessionGen.get()) return@launch
             if (rejoined && c.localNodeId == c.originalHostId) {
                 val newEpoch = maxOf(epoch, target.epoch) + 1
                 epoch = newEpoch

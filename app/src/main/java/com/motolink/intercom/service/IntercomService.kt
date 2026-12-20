@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * ForegroundService that owns the MotoLink v2.0 intercom session so audio and mesh relay
@@ -54,7 +55,9 @@ class IntercomService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var foregroundStarted = false
+    @Volatile
     private var isEngineActive = false
+    private val engineStartGen = AtomicLong(0L)
 
     override fun onCreate() {
         super.onCreate()
@@ -295,9 +298,13 @@ class IntercomService : Service() {
         val route = audioRouter.start()
         _uiState.update { it.copy(audioRoute = route) }
 
+        val myGen = engineStartGen.get()
         val threshold = NativeAudioBridge.voxLevelToThreshold(_uiState.value.voxLevel)
         serviceScope.launch(Dispatchers.IO) {
             val started = try {
+                if (myGen != engineStartGen.get()) {
+                    return@launch
+                }
                 NativeAudioBridge.startMeshEngine(
                     port = GroupSessionController.AUDIO_PORT,
                     vadThreshold = threshold,
@@ -309,6 +316,11 @@ class IntercomService : Service() {
                 )
             } finally {
                 groupMasterKey.fill(0)
+            }
+
+            if (myGen != engineStartGen.get()) {
+                if (started) NativeAudioBridge.stopEngine()
+                return@launch
             }
 
             if (!started) {
@@ -328,10 +340,18 @@ class IntercomService : Service() {
             isEngineActive = true
             NativeAudioBridge.setMuted(_uiState.value.isMuted)
 
+            // Now that native MeshRouter is open, flush all tracked UDP peers & relay links
+            // and send the initial HELLO/ROSTER announcement.
+            serviceScope.launch(Dispatchers.Main.immediate) {
+                if (myGen == engineStartGen.get() && isEngineActive) {
+                    sessionController.onAudioEngineReady()
+                }
+            }
+
             val sessionId = NativeAudioBridge.getInputSessionId()
             if (sessionId > 0) {
                 serviceScope.launch(Dispatchers.Main.immediate) {
-                    if (isEngineActive) {
+                    if (myGen == engineStartGen.get() && isEngineActive) {
                         audioRouter.attachAudioEffects(sessionId)
                     }
                 }
@@ -392,6 +412,7 @@ class IntercomService : Service() {
     }
 
     private fun stopAudioOnly() {
+        engineStartGen.incrementAndGet()
         if (isEngineActive) {
             isEngineActive = false
             NativeAudioBridge.stopEngine()

@@ -372,7 +372,7 @@ class MainActivity : AppCompatActivity() {
             setPadding((16 * dp).toInt(), (16 * dp).toInt(), (16 * dp).toInt(), (16 * dp).toInt())
         }
 
-        val dialog = AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
             .setTitle("Join \"${channel.channelName}\"")
             .setMessage("Enter the 4-digit entry PIN shown on the host phone.")
             .setView(input)

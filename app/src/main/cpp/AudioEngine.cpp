@@ -89,7 +89,8 @@ bool AudioEngine::startGroup(uint16_t bindPort,
                              bool relayEnabled,
                              uint8_t defaultTtl,
                              bool isBluetoothRoute) {
-    stop();
+    std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
+    stopLocked();
 
     if (groupMasterKey == nullptr || localNodeId == 0) {
         return false;
@@ -156,6 +157,11 @@ bool AudioEngine::startGroup(uint16_t bindPort,
 }
 
 void AudioEngine::stop() {
+    std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
+    stopLocked();
+}
+
+void AudioEngine::stopLocked() {
     const bool wasRunning = running_.exchange(false, std::memory_order_acq_rel);
     // Wake pollReceive(-1) cleanly BEFORE joining rxThread_ to avoid fd-reuse races.
     meshTransport_.signalStop();

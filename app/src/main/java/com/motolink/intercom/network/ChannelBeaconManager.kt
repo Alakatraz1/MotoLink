@@ -135,13 +135,13 @@ class ChannelBeaconManager(
         val advData = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
             .setIncludeTxPowerLevel(false)
-            .addManufacturerData(MANUFACTURER_ID, primaryPayload)
+            .addManufacturerData(MANUFACTURER_ID_HEADER, primaryPayload)
             .build()
 
         val scanResponse = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
             .setIncludeTxPowerLevel(false)
-            .addManufacturerData(MANUFACTURER_ID, scanRespPayload)
+            .addManufacturerData(MANUFACTURER_ID_NAME, scanRespPayload)
             .build()
 
         try {
@@ -181,7 +181,7 @@ class ChannelBeaconManager(
         scanner = sc
 
         val filter = ScanFilter.Builder()
-            .setManufacturerData(MANUFACTURER_ID, byteArrayOf(GroupAuthProtocol.PROTOCOL_VERSION.toByte()))
+            .setManufacturerData(MANUFACTURER_ID_HEADER, byteArrayOf(GroupAuthProtocol.PROTOCOL_VERSION.toByte()))
             .build()
 
         val settings = ScanSettings.Builder()
@@ -253,7 +253,7 @@ class ChannelBeaconManager(
 
     private fun handleBleScanResult(result: ScanResult) {
         val record = result.scanRecord ?: return
-        val bytes = record.getManufacturerSpecificData(MANUFACTURER_ID) ?: return
+        val bytes = record.getManufacturerSpecificData(MANUFACTURER_ID_HEADER) ?: return
         if (bytes.size < 14 || bytes[0].toInt() != GroupAuthProtocol.PROTOCOL_VERSION) return
 
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
@@ -268,13 +268,16 @@ class ChannelBeaconManager(
 
         val (rideMode, role) = GroupAuthProtocol.unpackFlags(flags)
 
-        // Extract channel name from scan response payload appended after primary data by Android
+        // Separate Manufacturer ID for scan response avoids Android SparseArray overwrite bug.
         var name = "MotoLink-${String.format("%04X", groupId and 0xFFFF)}"
-        if (bytes.size > 18) {
-            val respGroup = ByteBuffer.wrap(bytes, 14, 4).order(ByteOrder.BIG_ENDIAN).int
+        var hasNameInPacket = false
+        val nameData = record.getManufacturerSpecificData(MANUFACTURER_ID_NAME)
+        if (nameData != null && nameData.size > 4) {
+            val respGroup = ByteBuffer.wrap(nameData, 0, 4).order(ByteOrder.BIG_ENDIAN).int
             if (respGroup == groupId) {
-                val decoded = String(bytes, 18, bytes.size - 18, Charsets.UTF_8)
+                val decoded = String(nameData, 4, nameData.size - 4, Charsets.UTF_8)
                 name = GroupAuthProtocol.sanitizeName(decoded, name)
+                hasNameInPacket = true
             }
         }
 
@@ -291,7 +294,7 @@ class ChannelBeaconManager(
 
         val key = "BLE:$groupId:$address"
         val existing = channels[key]
-        val resolvedName = if (bytes.size > 18) name else (existing?.channelName ?: name)
+        val resolvedName = if (hasNameInPacket) name else (existing?.channelName ?: name)
 
         channels[key] = DiscoveredChannel(
             groupId = groupId,
@@ -348,7 +351,8 @@ class ChannelBeaconManager(
 
     companion object {
         private const val TAG = "MotoLinkBeacon"
-        const val MANUFACTURER_ID = 0x4D4C
+        const val MANUFACTURER_ID_HEADER = 0x4D4C
+        const val MANUFACTURER_ID_NAME = 0x4D4D
         private const val STALE_CHANNEL_MS = 12_000L
     }
 }

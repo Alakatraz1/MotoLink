@@ -138,14 +138,15 @@ class BluetoothRelayManager(
         return session.outQueue.trySend(frame).isSuccess
     }
 
-    fun closeLink(linkId: Int) {
-        val session = links.remove(linkId) ?: return
+    fun closeLink(linkId: Int): Boolean {
+        val session = links.remove(linkId) ?: return false
         session.readerJob?.cancel()
         session.writerJob?.cancel()
         session.outQueue.close()
         runCatching { session.socket.close() }
         NativeAudioBridge.removeRelayLink(linkId)
         Log.i(TAG, "Relay link $linkId closed")
+        return true
     }
 
     fun stopAll() {
@@ -178,8 +179,7 @@ class BluetoothRelayManager(
             } catch (_: IOException) {
                 // Handled by cleanup
             } finally {
-                if (links.containsKey(linkId)) {
-                    closeLink(linkId)
+                if (closeLink(linkId)) {
                     onLinkClosed(linkId)
                 }
             }
@@ -210,8 +210,7 @@ class BluetoothRelayManager(
             } catch (_: IOException) {
                 // Peer disconnected or out of range
             } finally {
-                if (links.containsKey(linkId)) {
-                    closeLink(linkId)
+                if (closeLink(linkId)) {
                     onLinkClosed(linkId)
                 }
             }

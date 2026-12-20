@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,7 +24,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 
 /**
@@ -48,7 +52,8 @@ class WifiDirectGroupHelper(
     private var channel: WifiP2pManager.Channel? = null
     private var receiverRegistered = false
     private var pollJob: Job? = null
-    private var onGoIpCallback: ((String) -> Unit)? = null
+    private val opMutex = Mutex()
+    private val onGoIpCallback = AtomicReference<((String) -> Unit)?>(null)
 
     private val p2pReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -58,7 +63,7 @@ class WifiDirectGroupHelper(
                 mgr.requestConnectionInfo(ch) { info ->
                     val goIp = info?.groupOwnerAddress?.hostAddress
                     if (info != null && info.groupFormed && !info.isGroupOwner && !goIp.isNullOrBlank()) {
-                        onGoIpCallback?.invoke(goIp)
+                        onGoIpCallback.get()?.invoke(goIp)
                     }
                 }
             }
@@ -80,8 +85,8 @@ class WifiDirectGroupHelper(
         ssid: String,
         passphrase: String,
         prefer5Ghz: Boolean = true
-    ): CreateResult {
-        val mgr = wifiP2pManager ?: return CreateResult(false, false, WifiP2pManager.ERROR)
+    ): CreateResult = opMutex.withLock {
+        val mgr = wifiP2pManager ?: return@withLock CreateResult(false, false, WifiP2pManager.ERROR)
         val ch = ensureChannel(mgr)
         removeStaleGroupIfPresent(mgr, ch)
 
@@ -93,7 +98,7 @@ class WifiDirectGroupHelper(
                 for (attempt in 1..3) {
                     val reason = createGroupSuspend(mgr, ch, cfg5)
                     Log.i(TAG, "5 GHz createGroup attempt $attempt -> ${reasonText(reason)}")
-                    if (reason == ACTION_OK) return CreateResult(true, is5Ghz = true, ACTION_OK)
+                    if (reason == ACTION_OK) return@withLock CreateResult(true, is5Ghz = true, ACTION_OK)
                     lastReason = reason
                     if (reason != WifiP2pManager.BUSY && reason != WifiP2pManager.ERROR) break
                     delay(550L)
@@ -106,7 +111,7 @@ class WifiDirectGroupHelper(
             for (attempt in 1..2) {
                 val reason = createGroupSuspend(mgr, ch, cfgAuto)
                 Log.i(TAG, "Auto-band createGroup attempt $attempt -> ${reasonText(reason)}")
-                if (reason == ACTION_OK) return CreateResult(true, is5Ghz = false, ACTION_OK)
+                if (reason == ACTION_OK) return@withLock CreateResult(true, is5Ghz = false, ACTION_OK)
                 lastReason = reason
                 delay(550L)
             }
@@ -114,7 +119,7 @@ class WifiDirectGroupHelper(
 
         val legacyReason = createGroupSuspend(mgr, ch, null)
         Log.i(TAG, "Legacy createGroup -> ${reasonText(legacyReason)}")
-        return CreateResult(legacyReason == ACTION_OK, is5Ghz = false, legacyReason)
+        CreateResult(legacyReason == ACTION_OK, is5Ghz = false, legacyReason)
     }
 
     @SuppressLint("MissingPermission")
@@ -123,31 +128,39 @@ class WifiDirectGroupHelper(
         passphrase: String,
         timeoutMs: Long = 12_000L,
         onStatus: (String) -> Unit
-    ): String? {
-        val mgr = wifiP2pManager ?: return null
+    ): String? = opMutex.withLock {
+        val mgr = wifiP2pManager ?: return@withLock null
         val ch = ensureChannel(mgr)
         registerReceiver()
 
-        var resolvedIp: String? = null
-        onGoIpCallback = { ip -> resolvedIp = ip }
+        val resolvedIpRef = AtomicReference<String?>(null)
+        val resolvedDeferred = CompletableDeferred<String>()
+        onGoIpCallback.set { ip ->
+            resolvedIpRef.set(ip)
+            resolvedDeferred.complete(ip)
+        }
 
         // Reuse existing group if already connected
         val existing = requestConnectionInfoSuspend(mgr, ch)
         if (existing != null && existing.groupFormed && !existing.isGroupOwner) {
             val existingIp = existing.groupOwnerAddress?.hostAddress
-            if (!existingIp.isNullOrBlank()) return existingIp
+            if (!existingIp.isNullOrBlank()) {
+                onGoIpCallback.set(null)
+                return@withLock existingIp
+            }
         }
 
         removeStaleGroupIfPresent(mgr, ch)
 
         pollJob?.cancel()
         pollJob = scope.launch(Dispatchers.Main.immediate) {
-            while (isActive && resolvedIp == null) {
+            while (isActive && resolvedIpRef.get() == null) {
                 delay(500L)
                 val info = requestConnectionInfoSuspend(mgr, ch)
                 val goIp = info?.groupOwnerAddress?.hostAddress
                 if (info != null && info.groupFormed && !info.isGroupOwner && !goIp.isNullOrBlank()) {
-                    resolvedIp = goIp
+                    resolvedIpRef.set(goIp)
+                    resolvedDeferred.complete(goIp)
                 }
             }
         }
@@ -155,7 +168,7 @@ class WifiDirectGroupHelper(
         val deadline = System.currentTimeMillis() + timeoutMs
         var attempt = 0
         try {
-            while (resolvedIp == null && System.currentTimeMillis() < deadline) {
+            while (resolvedIpRef.get() == null && System.currentTimeMillis() < deadline) {
                 attempt++
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && attempt <= 2) {
                     val cfg = buildJoinConfig(ssid, passphrase)
@@ -164,8 +177,10 @@ class WifiDirectGroupHelper(
                         val reason = connectSuspend(mgr, ch, cfg)
                         Log.i(TAG, "Direct SSID connect attempt $attempt -> ${reasonText(reason)}")
                         if (reason == ACTION_OK) {
-                            waitForIp(deadline) { resolvedIp }
-                            if (resolvedIp != null) return resolvedIp
+                            withTimeoutOrNull((deadline - System.currentTimeMillis()).coerceAtLeast(1L)) {
+                                resolvedDeferred.await()
+                            }
+                            resolvedIpRef.get()?.let { return@withLock it }
                             continue
                         }
                         if (reason == WifiP2pManager.BUSY) {
@@ -190,21 +205,22 @@ class WifiDirectGroupHelper(
                         connectSuspend(mgr, ch, cfg)
                     }
                 }
-                waitForIp((System.currentTimeMillis() + 3000L).coerceAtMost(deadline)) { resolvedIp }
+                val slice = (3000L).coerceAtMost((deadline - System.currentTimeMillis()).coerceAtLeast(1L))
+                withTimeoutOrNull(slice) { resolvedDeferred.await() }
             }
         } finally {
             pollJob?.cancel()
             pollJob = null
-            onGoIpCallback = null
+            onGoIpCallback.set(null)
         }
-        return resolvedIp
+        resolvedIpRef.get()
     }
 
     @SuppressLint("MissingPermission")
     fun teardown() {
         pollJob?.cancel()
         pollJob = null
-        onGoIpCallback = null
+        onGoIpCallback.set(null)
 
         val mgr = wifiP2pManager
         val ch = channel
