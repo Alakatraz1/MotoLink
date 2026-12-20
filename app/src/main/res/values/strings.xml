@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MotoLink</string>
+    <string name="battery_tip" formatted="false">Tip: Turn on Airplane Mode + Wi-Fi/BT to save 40% battery.</string>
+    <string name="mode_wifi_direct">Wi-Fi Direct (5 GHz)</string>
+    <string name="mode_hotspot_lan">Hotspot LAN Mode</string>
+    <string name="btn_host_ride">HOST RIDE</string>
+    <string name="btn_join_ride">JOIN RIDE</string>
+    <string name="btn_hotspot_find">AUTO-FIND ON HOTSPOT</string>
+    <string name="hotspot_hint">Turn on 5 GHz Mobile Hotspot on one phone (mobile data OFF), connect the other phone to it, then tap AUTO-FIND on both.</string>
+    <string name="btn_cancel">CANCEL</string>
+    <string name="btn_mute_mic">MUTE MIC</string>
+    <string name="btn_unmute_mic">UNMUTE MIC</string>
+    <string name="btn_disconnect">DISCONNECT</string>
+    <string name="btn_battery_opt_fix">DISABLE BATTERY KILLER</string>
+    <string name="btn_battery_opt_ok">BATTERY UNRESTRICTED</string>
+    <string name="notification_channel_name">MotoLink Intercom</string>
+    <string name="notification_channel_desc">Keeps offline rider-to-pillion audio active with the screen off.</string>
+    <string name="permissions_needed">Microphone, Bluetooth, and Nearby Wi-Fi permissions are required.</string>
+</resources>

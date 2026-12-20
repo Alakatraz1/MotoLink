@@ -1,0 +1,26 @@
+# Gradle & Android Studio
+.gradle/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+local.properties
+*.iml
+.idea/
+.DS_Store
+
+# Signing & Secrets
+*.jks
+*.keystore
+keystore.properties
+
+# NDK / CMake host builds
+tests/build/
+*.o
+*.so
+
+# APKs & Bundles (keep only published APK in releases/)
+*.apk
+*.aab
+!releases/*.apk
