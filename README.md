@@ -14,7 +14,7 @@ Ultra-low-battery, zero-bloat, offline Android intercom — **Pillion (1-on-1)**
 
 Download and sideload the pre-built APK directly onto Android 11–15 phones (`arm64-v8a` + `armeabi-v7a`):
 
-- **Direct link (`releases/`):** [MotoLink-v2.0.0.apk](https://github.com/Alakatraz1/MotoLink/raw/main/releases/MotoLink-v2.0.0.apk)
+- **Direct link (`releases/`):** [MotoLink-v2.0.1.apk](https://github.com/Alakatraz1/MotoLink/raw/main/releases/MotoLink-v2.0.1.apk)
 - **Browse folder:** [releases/](releases/) (install guide included)
 - **GitHub Releases:** [Latest Release](https://github.com/Alakatraz1/MotoLink/releases/latest)
 

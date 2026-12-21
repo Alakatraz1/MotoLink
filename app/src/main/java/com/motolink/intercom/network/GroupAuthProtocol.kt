@@ -39,6 +39,7 @@ object GroupAuthProtocol {
     const val CTRL_LEAVE: Byte = 0x06
 
     const val FLAG_REJOIN: Byte = 0x01
+    const val FLAG_HOTSPOT_LAN: Int = 0x08
     const val MAX_NAME_BYTES = 16
 
     fun sanitizeName(raw: String, fallback: String = "Rider"): String {
@@ -355,7 +356,7 @@ object GroupAuthProtocol {
         )
     }
 
-    fun packFlags(rideMode: RideMode, role: NodeRole): Int {
+    fun packFlags(rideMode: RideMode, role: NodeRole, isHotspotLan: Boolean = false): Int {
         val modeBit = if (rideMode == RideMode.GROUP) 0x01 else 0x00
         val roleBits = when (role) {
             NodeRole.ORIGINAL_HOST -> 1
@@ -363,8 +364,11 @@ object GroupAuthProtocol {
             NodeRole.MEMBER -> 3
             NodeRole.NONE -> 0
         } shl 1
-        return modeBit or roleBits
+        val lanBit = if (isHotspotLan) FLAG_HOTSPOT_LAN else 0
+        return modeBit or roleBits or lanBit
     }
+
+    fun isHotspotLanFlag(flags: Int): Boolean = (flags and FLAG_HOTSPOT_LAN) != 0
 
     fun unpackFlags(flags: Int): Pair<RideMode, NodeRole> {
         val mode = if ((flags and 0x01) != 0) RideMode.GROUP else RideMode.PILLION
@@ -503,7 +507,7 @@ object GroupAuthProtocol {
             }
             val entry = entries.getOrPut(sourceKey) { Entry() }
             if (nowMs < entry.cooldownUntilMs) return false
-            if (nowMs - entry.lastAttemptMs < 1_000L) return false
+            if (nowMs - entry.lastAttemptMs < 350L) return false
             entry.lastAttemptMs = nowMs
             return true
         }

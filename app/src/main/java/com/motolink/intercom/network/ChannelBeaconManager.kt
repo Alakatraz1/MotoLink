@@ -15,6 +15,7 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.util.Log
+import com.motolink.intercom.model.ConnectionMode
 import com.motolink.intercom.model.DiscoveredChannel
 import com.motolink.intercom.model.NodeRole
 import com.motolink.intercom.model.RideMode
@@ -51,6 +52,8 @@ class ChannelBeaconManager(
     private var isAdvertising = false
     private var isScanning = false
     private var pruneJob: Job? = null
+    @Volatile
+    private var preferredConnectionMode: ConnectionMode = ConnectionMode.WIFI_DIRECT
 
     private val channels = ConcurrentHashMap<String, DiscoveredChannel>()
     private val bleDevices = ConcurrentHashMap<String, BluetoothDevice>()
@@ -93,7 +96,8 @@ class ChannelBeaconManager(
         memberCount: Int,
         epoch: Int,
         bleL2capPsm: Int,
-        lowPower: Boolean
+        lowPower: Boolean,
+        connectionMode: ConnectionMode = ConnectionMode.WIFI_DIRECT
     ) {
         stopAdvertising()
         if (!PermissionHelper.hasBluetoothAdvertise(appContext)) return
@@ -104,7 +108,13 @@ class ChannelBeaconManager(
 
         val primaryPayload = ByteBuffer.allocate(14).order(ByteOrder.BIG_ENDIAN).apply {
             put(GroupAuthProtocol.PROTOCOL_VERSION.toByte())
-            put(GroupAuthProtocol.packFlags(rideMode, role).toByte())
+            put(
+                GroupAuthProtocol.packFlags(
+                    rideMode = rideMode,
+                    role = role,
+                    isHotspotLan = (connectionMode == ConnectionMode.HOTSPOT_LAN)
+                ).toByte()
+            )
             putInt(groupId)
             putShort((nodeId and 0xFFFF).toShort())
             put(hopCount.coerceIn(0, 255).toByte())
@@ -166,8 +176,12 @@ class ChannelBeaconManager(
     }
 
     @SuppressLint("MissingPermission")
-    fun startScanning(lowLatency: Boolean) {
+    fun startScanning(
+        lowLatency: Boolean,
+        preferredMode: ConnectionMode = ConnectionMode.WIFI_DIRECT
+    ) {
         stopScanning()
+        preferredConnectionMode = preferredMode
         channels.clear()
         bleDevices.clear()
         emitChannels()
@@ -267,6 +281,7 @@ class ChannelBeaconManager(
         val psm = buf.short.toInt() and 0xFFFF
 
         val (rideMode, role) = GroupAuthProtocol.unpackFlags(flags)
+        val isHotspotLan = GroupAuthProtocol.isHotspotLanFlag(flags)
 
         // Separate Manufacturer ID for scan response avoids Android SparseArray overwrite bug.
         var name = "MotoLink-${String.format("%04X", groupId and 0xFFFF)}"
@@ -284,12 +299,13 @@ class ChannelBeaconManager(
         val address = result.device?.address ?: return
         result.device?.let { bleDevices[address] = it }
 
-        // If advertiser is a direct Host/Interim Host with hop==0, joiners prefer Wi-Fi Direct
-        // (with automatic BLE L2CAP fallback); if hop > 0 or member relay, connect via BLE L2CAP!
-        val transportHint = if (role == NodeRole.MEMBER || hop > 0) {
-            TransportHint.BLE_RELAY
-        } else {
-            TransportHint.WIFI_DIRECT
+        // If advertiser is a direct Host/Interim Host with hop==0, respect its Hotspot LAN flag
+        // or prefer Wi-Fi Direct (with automatic BLE L2CAP fallback); if hop > 0 or member relay,
+        // connect via BLE L2CAP.
+        val transportHint = when {
+            role == NodeRole.MEMBER || hop > 0 -> TransportHint.BLE_RELAY
+            isHotspotLan -> TransportHint.HOTSPOT_LAN
+            else -> TransportHint.WIFI_DIRECT
         }
 
         val key = "BLE:$groupId:$address"
@@ -330,16 +346,78 @@ class ChannelBeaconManager(
 
     private fun sortedChannels(): List<DiscoveredChannel> {
         val now = System.currentTimeMillis()
-        // Deduplicate by (groupId, advertiserNodeId) keeping strongest / direct entry
-        return channels.values
-            .filter { now - it.lastSeenMs <= STALE_CHANNEL_MS }
-            .sortedWith(
-                compareBy<DiscoveredChannel>(
-                    { it.hopCount },
-                    { if (it.transportHint == TransportHint.WIFI_DIRECT) 0 else 1 },
-                    { -it.rssi }
+        val preferred = preferredConnectionMode
+        val active = channels.values.filter { now - it.lastSeenMs <= STALE_CHANNEL_MS }
+
+        // Merge BLE + LAN beacons from the same (groupId, advertiserNodeId) into one card so
+        // joiners have both lanHostIp and BLE L2CAP fallback info without duplicate cards.
+        val merged = active
+            .groupBy { it.groupId to it.advertiserNodeId }
+            .map { (key, entries) ->
+                val (groupId, nodeId) = key
+                val fallbackName = "MotoLink-${String.format("%04X", groupId and 0xFFFF)}"
+                val latest = entries.maxWith(
+                    compareBy<DiscoveredChannel>(
+                        { it.epoch },
+                        { if (it.advertiserRole != NodeRole.NONE) 1 else 0 },
+                        { it.lastSeenMs }
+                    )
                 )
+                val bestName = entries
+                    .filter { it.channelName != fallbackName && it.channelName.isNotBlank() }
+                    .maxByOrNull { it.lastSeenMs }
+                    ?.channelName
+                    ?: latest.channelName
+                val lanEntry = entries
+                    .filter { !it.lanHostIp.isNullOrBlank() }
+                    .maxByOrNull { it.lastSeenMs }
+                val bleEntry = entries
+                    .filter { !it.bleDeviceAddress.isNullOrBlank() }
+                    .maxByOrNull { it.rssi }
+                val hopCount = entries.minOf { it.hopCount }
+                val anyHotspotLan = entries.any { it.transportHint == TransportHint.HOTSPOT_LAN }
+                val hint = when {
+                    hopCount > 0 || latest.advertiserRole == NodeRole.MEMBER ->
+                        TransportHint.BLE_RELAY
+                    lanEntry != null &&
+                        (preferred == ConnectionMode.HOTSPOT_LAN || anyHotspotLan) ->
+                        TransportHint.HOTSPOT_LAN
+                    anyHotspotLan -> TransportHint.HOTSPOT_LAN
+                    else -> TransportHint.WIFI_DIRECT
+                }
+                DiscoveredChannel(
+                    groupId = groupId,
+                    channelName = bestName,
+                    rideMode = latest.rideMode,
+                    advertiserRole = latest.advertiserRole,
+                    advertiserNodeId = nodeId,
+                    hopCount = hopCount,
+                    memberCount = entries.maxOf { it.memberCount },
+                    epoch = entries.maxOf { it.epoch },
+                    transportHint = hint,
+                    bleDeviceAddress = bleEntry?.bleDeviceAddress,
+                    bleL2capPsm = bleEntry?.bleL2capPsm?.takeIf { it > 0 }
+                        ?: entries.maxOf { it.bleL2capPsm },
+                    lanHostIp = lanEntry?.lanHostIp,
+                    rssi = bleEntry?.rssi ?: entries.maxOf { it.rssi },
+                    lastSeenMs = entries.maxOf { it.lastSeenMs }
+                )
+            }
+
+        return merged.sortedWith(
+            compareBy<DiscoveredChannel>(
+                { it.hopCount },
+                {
+                    val matchesPreferred =
+                        (preferred == ConnectionMode.HOTSPOT_LAN &&
+                            it.transportHint == TransportHint.HOTSPOT_LAN) ||
+                            (preferred == ConnectionMode.WIFI_DIRECT &&
+                                it.transportHint == TransportHint.WIFI_DIRECT)
+                    if (matchesPreferred) 0 else 1
+                },
+                { -it.rssi }
             )
+        )
     }
 
     private fun emitChannels() {

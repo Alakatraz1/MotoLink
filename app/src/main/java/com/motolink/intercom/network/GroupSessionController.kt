@@ -19,6 +19,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.net.BindException
@@ -253,8 +254,8 @@ class GroupSessionController(
             // Start UDP auth & LAN beacon listener immediately (MIUI-safe: no broadcast reliance)
             startUdpControlListener(gen)
 
-            // Start BLE L2CAP server for multi-hop relay / direct BLE fallback
-            val psm = if (rideMode == RideMode.GROUP) relayManager.startServer() else 0
+            // Start BLE L2CAP server for multi-hop relay (Group) and cross-OEM fallback (Pillion)
+            val psm = relayManager.startServer()
 
             // Advertise named channel via BLE & LAN UDP beacons
             refreshAdvertising(lowPower = false, psmOverride = psm)
@@ -277,7 +278,7 @@ class GroupSessionController(
         isDiscoveringForUi = true
 
         callbacks.onStateChanged(ConnectionState.DISCOVERING, "Scanning nearby MotoLink channels…")
-        beaconManager.startScanning(lowLatency = true)
+        beaconManager.startScanning(lowLatency = true, preferredMode = connectionMode)
         startUdpControlListener(gen)
     }
 
@@ -356,69 +357,67 @@ class GroupSessionController(
 
             val effectivePin = rejoinCreds?.pin ?: pin
 
-            // 1. Primary path based on advertised transport hint
-            when (channel.transportHint) {
-                TransportHint.WIFI_DIRECT -> {
-                    if (effectivePin != null && wifiDirectHelper.isWifiEnabled()) {
-                        val ssid = GroupAuthProtocol.wifiDirectSsid(targetGroupId)
-                        val pass = GroupAuthProtocol.wifiDirectPassphrase(targetGroupId, effectivePin)
-                        val goIp = wifiDirectHelper.connectToHost(ssid, pass, timeoutMs = 10_000L) { msg ->
-                            if (gen == sessionGen.get() && rejoinCreds == null) {
-                                callbacks.onStateChanged(ConnectionState.CONNECTING, msg)
-                            }
-                        }
-                        if (gen != sessionGen.get()) return false
-                        if (!goIp.isNullOrBlank()) {
-                            responseBytes = sendUdpJoinRequest(goIp, reqBytes)
-                            if (responseBytes != null) {
-                                connectedUdpIp = goIp
-                            }
-                        }
-                    }
-                    // Automatic BLE L2CAP fallback in Group Mode if Wi-Fi Direct failed
-                    if (responseBytes == null &&
-                        channel.rideMode == RideMode.GROUP &&
-                        channel.bleDeviceAddress != null &&
-                        channel.bleL2capPsm > 0
-                    ) {
-                        val dev = beaconManager.getBleDevice(channel.bleDeviceAddress)
-                        if (dev != null) {
-                            val linkId = relayManager.connectToPeer(dev, channel.bleL2capPsm)
-                            if (linkId > 0) {
-                                responseBytes = sendRelayJoinRequest(linkId, reqBytes)
-                                if (responseBytes != null) {
-                                    connectedRelayLinkId = linkId
-                                } else {
-                                    relayManager.closeLink(linkId)
-                                }
-                            }
-                        }
+            // 1. Instant direct LAN UDP attempt when the advertiser's IP is known
+            if (!channel.lanHostIp.isNullOrBlank()) {
+                responseBytes = sendUdpJoinRequest(channel.lanHostIp, reqBytes)
+                if (responseBytes != null) {
+                    connectedUdpIp = channel.lanHostIp
+                }
+            }
+
+            // 2. Wi-Fi Direct association + UDP auth on the group owner IP
+            if (responseBytes == null &&
+                channel.transportHint == TransportHint.WIFI_DIRECT &&
+                activeConnectionMode == ConnectionMode.WIFI_DIRECT &&
+                effectivePin != null &&
+                wifiDirectHelper.isWifiEnabled()
+            ) {
+                val ssid = GroupAuthProtocol.wifiDirectSsid(targetGroupId)
+                val pass = GroupAuthProtocol.wifiDirectPassphrase(targetGroupId, effectivePin)
+                val goIp = wifiDirectHelper.connectToHost(ssid, pass, timeoutMs = 15_000L) { msg ->
+                    if (gen == sessionGen.get() && rejoinCreds == null) {
+                        callbacks.onStateChanged(ConnectionState.CONNECTING, msg)
                     }
                 }
+                if (gen != sessionGen.get()) return false
+                if (!goIp.isNullOrBlank()) {
+                    if (rejoinCreds == null) {
+                        callbacks.onStateChanged(
+                            ConnectionState.CONNECTING,
+                            "Authenticating with \"${channel.channelName}\"…"
+                        )
+                    }
+                    responseBytes = sendUdpJoinRequest(goIp, reqBytes)
+                    if (responseBytes != null) {
+                        connectedUdpIp = goIp
+                    }
+                } else {
+                    Log.w(TAG, "Wi-Fi Direct connectToHost returned null for ${channel.channelName}")
+                }
+            }
 
-                TransportHint.HOTSPOT_LAN -> {
-                    val hostIp = channel.lanHostIp
-                    if (!hostIp.isNullOrBlank()) {
-                        responseBytes = sendUdpJoinRequest(hostIp, reqBytes)
+            // 3. BLE L2CAP CoC path for multi-hop relay and cross-OEM fallback (Pillion & Group)
+            if (responseBytes == null &&
+                channel.bleDeviceAddress != null &&
+                channel.bleL2capPsm > 0
+            ) {
+                val dev = beaconManager.getBleDevice(channel.bleDeviceAddress)
+                if (dev != null) {
+                    if (rejoinCreds == null) {
+                        val btMsg = if (channel.transportHint == TransportHint.BLE_RELAY) {
+                            "Connecting via Bluetooth relay…"
+                        } else {
+                            "Trying Bluetooth fallback…"
+                        }
+                        callbacks.onStateChanged(ConnectionState.CONNECTING, btMsg)
+                    }
+                    val linkId = relayManager.connectToPeer(dev, channel.bleL2capPsm)
+                    if (linkId > 0) {
+                        responseBytes = sendRelayJoinRequest(linkId, reqBytes)
                         if (responseBytes != null) {
-                            connectedUdpIp = hostIp
-                        }
-                    }
-                }
-
-                TransportHint.BLE_RELAY -> {
-                    if (channel.bleDeviceAddress != null && channel.bleL2capPsm > 0) {
-                        val dev = beaconManager.getBleDevice(channel.bleDeviceAddress)
-                        if (dev != null) {
-                            val linkId = relayManager.connectToPeer(dev, channel.bleL2capPsm)
-                            if (linkId > 0) {
-                                responseBytes = sendRelayJoinRequest(linkId, reqBytes)
-                                if (responseBytes != null) {
-                                    connectedRelayLinkId = linkId
-                                } else {
-                                    relayManager.closeLink(linkId)
-                                }
-                            }
+                            connectedRelayLinkId = linkId
+                        } else {
+                            relayManager.closeLink(linkId)
                         }
                     }
                 }
@@ -426,8 +425,15 @@ class GroupSessionController(
 
             if (gen != sessionGen.get()) return false
             if (responseBytes == null) {
+                Log.w(
+                    TAG,
+                    "Join failed for ${channel.channelName} (hint=${channel.transportHint}, " +
+                        "lanIp=${channel.lanHostIp}, blePsm=${channel.bleL2capPsm}, mode=$activeConnectionMode)"
+                )
                 if (rejoinCreds == null) {
-                    callbacks.onError("Could not reach \"${channel.channelName}\". Move closer and retry.")
+                    callbacks.onError(
+                        "Could not reach \"${channel.channelName}\". Move closer or try Hotspot LAN."
+                    )
                 }
                 return false
             }
@@ -525,6 +531,7 @@ class GroupSessionController(
                 startControlLoop(gen)
             } else {
                 beaconManager.stopAll()
+                relayManager.stopServer()
             }
 
             emitSessionInfo()
@@ -811,41 +818,45 @@ class GroupSessionController(
             relayLinkId = relayLinkId
         )
 
-        if (!engineStarted) {
-            engineStarted = true
-            callbacks.onStartAudioEngine(
-                groupMasterKey = c.groupMasterKey.copyOf(),
-                localNodeId = c.localNodeId,
-                relayEnabled = (c.rideMode == RideMode.GROUP),
-                defaultTtl = if (c.rideMode == RideMode.GROUP) 5 else 1,
-                primaryPeerIp = peerIp
-            )
-            if (c.rideMode == RideMode.GROUP) {
-                startControlLoop(gen)
-                refreshAdvertising(lowPower = true, psmOverride = relayManager.l2capPsm)
+        withContext(Dispatchers.Main.immediate) {
+            if (gen != sessionGen.get()) return@withContext
+            if (!engineStarted) {
+                engineStarted = true
+                callbacks.onStartAudioEngine(
+                    groupMasterKey = c.groupMasterKey.copyOf(),
+                    localNodeId = c.localNodeId,
+                    relayEnabled = (c.rideMode == RideMode.GROUP),
+                    defaultTtl = if (c.rideMode == RideMode.GROUP) 5 else 1,
+                    primaryPeerIp = peerIp
+                )
+                if (c.rideMode == RideMode.GROUP) {
+                    startControlLoop(gen)
+                    refreshAdvertising(lowPower = true, psmOverride = relayManager.l2capPsm)
+                } else {
+                    beaconManager.stopAll()
+                    relayManager.stopServer()
+                }
             } else {
-                beaconManager.stopAll()
+                if (peerIp != null) {
+                    NativeAudioBridge.addUdpPeer(peerIp, AUDIO_PORT)
+                }
             }
-        } else {
-            if (peerIp != null) {
-                NativeAudioBridge.addUdpPeer(peerIp, AUDIO_PORT)
+            if (relayLinkId != null && relayLinkId > 0) {
+                NativeAudioBridge.addRelayLink(relayLinkId)
             }
-        }
-        if (relayLinkId != null && relayLinkId > 0) {
-            NativeAudioBridge.addRelayLink(relayLinkId)
-        }
 
-        lastAnyRxMs = nowMs()
-        if (isReconnecting) {
-            isReconnecting = false
+            lastAnyRxMs = nowMs()
+            if (isReconnecting) {
+                isReconnecting = false
+            }
+            emitSessionInfo()
+            val statusMsg = if (c.rideMode == RideMode.GROUP) {
+                "Connected • ${members.size}/8 riders"
+            } else {
+                "Connected • E2EE"
+            }
+            callbacks.onStateChanged(ConnectionState.CONNECTED, statusMsg)
         }
-        emitSessionInfo()
-        val statusMsg = if (c.rideMode == RideMode.GROUP) {
-            "Connected • ${members.size}/8 riders"
-        } else {
-            "Connected • E2EE"
-        }
-        callbacks.onStateChanged(ConnectionState.CONNECTED, statusMsg)
         return okBytes
     }
 
@@ -1167,43 +1178,94 @@ class GroupSessionController(
             memberCount = members.size.coerceAtLeast(1),
             epoch = epoch,
             bleL2capPsm = psmOverride,
-            lowPower = lowPower
+            lowPower = lowPower,
+            connectionMode = c.connectionMode
         )
     }
 
-    private suspend fun sendUdpJoinRequest(hostIp: String, reqBytes: ByteArray): ByteArray? {
-        var socket: DatagramSocket? = null
-        return try {
-            socket = DatagramSocket().apply {
-                soTimeout = 400
-            }
-            val addr = InetAddress.getByName(hostIp)
-            val buf = ByteArray(1024)
-            repeat(5) {
-                runCatching {
-                    socket.send(DatagramPacket(reqBytes, reqBytes.size, addr, DISCOVERY_PORT))
-                }
-                val deadline = nowMs() + 550L
-                while (nowMs() < deadline) {
-                    try {
-                        val p = DatagramPacket(buf, buf.size)
-                        socket.receive(p)
-                        if (p.length > 0 &&
-                            (buf[0] == GroupAuthProtocol.TYPE_JOIN_OK ||
-                                buf[0] == GroupAuthProtocol.TYPE_JOIN_DENY)
-                        ) {
-                            return buf.copyOfRange(0, p.length)
+    private suspend fun sendUdpJoinRequest(hostIp: String, reqBytes: ByteArray): ByteArray? =
+        withContext(Dispatchers.IO) {
+            var socket: DatagramSocket? = null
+            var boundToSubnet = false
+            try {
+                val addr = InetAddress.getByName(hostIp)
+                val buf = ByteArray(1024)
+                repeat(6) { attempt ->
+                    val subnetLocal = if (!boundToSubnet) findLocalSubnetAddress(hostIp) else null
+                    if (socket == null || (subnetLocal != null && !boundToSubnet)) {
+                        runCatching { socket?.close() }
+                        socket = if (subnetLocal != null) {
+                            boundToSubnet = true
+                            Log.i(TAG, "Binding join UDP socket to local ${subnetLocal.hostAddress} for $hostIp")
+                            DatagramSocket(InetSocketAddress(subnetLocal, 0)).apply {
+                                soTimeout = 400
+                            }
+                        } else {
+                            DatagramSocket().apply {
+                                soTimeout = 400
+                            }
                         }
-                    } catch (_: SocketTimeoutException) {
+                    }
+
+                    val activeSock = socket ?: return@withContext null
+                    try {
+                        activeSock.send(DatagramPacket(reqBytes, reqBytes.size, addr, DISCOVERY_PORT))
+                    } catch (io: IOException) {
+                        Log.w(
+                            TAG,
+                            "UDP send attempt ${attempt + 1} to $hostIp: ${io.javaClass.simpleName}: ${io.message}"
+                        )
+                        delay(250L)
+                        return@repeat
+                    }
+
+                    val deadline = nowMs() + 850L
+                    while (nowMs() < deadline) {
+                        try {
+                            val p = DatagramPacket(buf, buf.size)
+                            activeSock.receive(p)
+                            if (p.length > 0 &&
+                                (buf[0] == GroupAuthProtocol.TYPE_JOIN_OK ||
+                                    buf[0] == GroupAuthProtocol.TYPE_JOIN_DENY)
+                            ) {
+                                return@withContext buf.copyOfRange(0, p.length)
+                            }
+                        } catch (_: SocketTimeoutException) {
+                        }
+                    }
+                }
+                null
+            } catch (t: Throwable) {
+                Log.w(TAG, "UDP join request to $hostIp failed: ${t.javaClass.simpleName}: ${t.message}")
+                null
+            } finally {
+                runCatching { socket?.close() }
+            }
+        }
+
+    private fun findLocalSubnetAddress(hostIp: String): InetAddress? {
+        return try {
+            val target = InetAddress.getByName(hostIp)
+            if (target !is Inet4Address) return null
+            val tb = target.address
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            while (ifaces.hasMoreElements()) {
+                val nif = ifaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val ia = addrs.nextElement()
+                    if (ia is Inet4Address && !ia.isLoopbackAddress) {
+                        val ab = ia.address
+                        if (ab[0] == tb[0] && ab[1] == tb[1] && ab[2] == tb[2]) {
+                            return ia
+                        }
                     }
                 }
             }
             null
-        } catch (t: Throwable) {
-            Log.w(TAG, "UDP join request to $hostIp failed: ${t.message}")
+        } catch (_: Throwable) {
             null
-        } finally {
-            runCatching { socket?.close() }
         }
     }
 

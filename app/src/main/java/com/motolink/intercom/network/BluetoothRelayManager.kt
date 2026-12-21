@@ -14,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -121,14 +122,25 @@ class BluetoothRelayManager(
             if (psm <= 0 || !PermissionHelper.hasBluetoothConnect(appContext)) return@withContext -1
             if (links.size >= MAX_RELAY_LINKS) return@withContext -1
             var socket: BluetoothSocket? = null
+            var watchdog: Job? = null
             try {
                 socket = device.createInsecureL2capChannel(psm)
+                val sockRef = socket
+                watchdog = launch {
+                    delay(CONNECT_TIMEOUT_MS)
+                    Log.w(TAG, "L2CAP connect timed out after ${CONNECT_TIMEOUT_MS}ms (PSM=$psm)")
+                    runCatching { sockRef.close() }
+                }
                 socket.connect()
+                watchdog.cancel()
+                watchdog = null
                 registerLink(socket)
             } catch (t: Throwable) {
                 Log.w(TAG, "L2CAP connect to PSM=$psm failed: ${t.message}")
                 runCatching { socket?.close() }
                 -1
+            } finally {
+                watchdog?.cancel()
             }
         }
 
@@ -223,5 +235,6 @@ class BluetoothRelayManager(
         private const val TAG = "MotoLinkRelay"
         const val MAX_RELAY_LINKS = 3
         private const val MAX_FRAME_BYTES = 1024
+        private const val CONNECT_TIMEOUT_MS = 6_500L
     }
 }
