@@ -43,6 +43,7 @@ add_library(motolink_native SHARED
     CryptoSession.cpp
     GroupCrypto.cpp
     MultiSpeakerMixer.cpp
+    MusicMixer.cpp
     MeshRouter.cpp
     MeshTransport.cpp
     VadProcessor.cpp

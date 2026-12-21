@@ -11,6 +11,15 @@ namespace {
 constexpr const char* kTag = "MotoLinkEngine";
 constexpr size_t kMaxPlaybackBacklogSamples = kFrameSamples * 4;  // 240 ms cap
 constexpr int kIdleOutputPauseFrames = 100;                       // ~6 seconds of silence
+constexpr int kMusicSilenceHangoverFrames = 5;                    // 300 ms
+constexpr int kHostDuckHoldFrames = 10;                           // 600 ms
+constexpr int64_t kMusicTimeoutMs = 2500;
+
+int64_t steadyNowMs() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 }  // namespace
 
 oboe::DataCallbackResult AudioEngine::InputCallback::onAudioReady(
@@ -82,6 +91,16 @@ void AudioEngine::setControlPacketCallback(ControlPacketCallback cb) {
     controlPacketCallback_ = std::move(cb);
 }
 
+void AudioEngine::setMusicStateCallback(MusicStateCallback cb) {
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    musicStateCallback_ = std::move(cb);
+}
+
+void AudioEngine::setRemoteVoiceCallback(RemoteVoiceCallback cb) {
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    remoteVoiceCallback_ = std::move(cb);
+}
+
 bool AudioEngine::startGroup(uint16_t bindPort,
                              float vadThreshold,
                              const uint8_t groupMasterKey[kCryptoKeyBytes],
@@ -100,9 +119,14 @@ bool AudioEngine::startGroup(uint16_t bindPort,
     vad_.setThreshold(vadThreshold);
     captureRing_.clear();
     playbackRing_.clear();
+    musicTxRing_.clear();
     isBluetoothRoute_.store(isBluetoothRoute, std::memory_order_release);
     muteChanged_.store(false, std::memory_order_release);
     outputWakeRequested_.store(false, std::memory_order_release);
+    musicShareActive_.store(false, std::memory_order_release);
+    musicReceivingReported_.store(false, std::memory_order_release);
+    remoteVoiceReported_.store(false, std::memory_order_release);
+    lastMusicRxMs_.store(0, std::memory_order_release);
     ctrlSeq_.store(0, std::memory_order_release);
 
     if (!opus_.init(kSampleRate, kChannels, kOpusBitrate)) {
@@ -110,18 +134,36 @@ bool AudioEngine::startGroup(uint16_t bindPort,
         return false;
     }
 
-    if (!mixer_.init(kSampleRate, kChannels)) {
-        __android_log_print(ANDROID_LOG_ERROR, kTag, "Failed to initialize MultiSpeakerMixer");
+    if (!musicOpus_.initMusic(kSampleRate, kChannels, kMusicOpusBitrate)) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "Failed to initialize music Opus encoder");
         opus_.release();
         return false;
     }
+
+    if (!mixer_.init(kSampleRate, kChannels)) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "Failed to initialize MultiSpeakerMixer");
+        musicOpus_.release();
+        opus_.release();
+        return false;
+    }
+
+    if (!musicMixer_.init(kSampleRate, kChannels)) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "Failed to initialize MusicMixer");
+        mixer_.release();
+        musicOpus_.release();
+        opus_.release();
+        return false;
+    }
+    musicMixer_.setEnabled(musicListenEnabled_.load(std::memory_order_acquire));
 
     if (!meshTransport_.open(bindPort, groupMasterKey, localNodeId, relayEnabled, defaultTtl)) {
         __android_log_print(ANDROID_LOG_ERROR,
                             kTag,
                             "Failed to open MeshTransport on port %u",
                             static_cast<unsigned>(bindPort));
+        musicMixer_.release();
         mixer_.release();
+        musicOpus_.release();
         opus_.release();
         return false;
     }
@@ -132,7 +174,9 @@ bool AudioEngine::startGroup(uint16_t bindPort,
             __android_log_print(ANDROID_LOG_ERROR, kTag, "Failed to open Oboe audio streams");
             closeStreamsLocked();
             meshTransport_.close();
+            musicMixer_.release();
             mixer_.release();
+            musicOpus_.release();
             opus_.release();
             return false;
         }
@@ -180,10 +224,17 @@ void AudioEngine::stopLocked() {
         closeStreamsLocked();
     }
 
+    musicMixer_.release();
     mixer_.release();
+    musicOpus_.release();
     opus_.release();
     captureRing_.clear();
     playbackRing_.clear();
+    musicTxRing_.clear();
+    musicShareActive_.store(false, std::memory_order_release);
+    musicReceivingReported_.store(false, std::memory_order_release);
+    remoteVoiceReported_.store(false, std::memory_order_release);
+    lastMusicRxMs_.store(0, std::memory_order_release);
     inputSessionId_.store(0, std::memory_order_release);
     needsStreamRestart_.store(false, std::memory_order_release);
     muteChanged_.store(false, std::memory_order_release);
@@ -210,6 +261,37 @@ void AudioEngine::setBluetoothRoute(bool isBluetooth) noexcept {
     if (isBluetooth) {
         outputWakeRequested_.store(true, std::memory_order_release);
     }
+}
+
+void AudioEngine::setMusicShareActive(bool active) noexcept {
+    const bool prev = musicShareActive_.exchange(active, std::memory_order_acq_rel);
+    if (!active && prev) {
+        musicTxRing_.clear();
+        if (remoteVoiceReported_.exchange(false, std::memory_order_acq_rel)) {
+            RemoteVoiceCallback cb;
+            {
+                std::lock_guard<std::mutex> lock(callbackMutex_);
+                cb = remoteVoiceCallback_;
+            }
+            if (cb) {
+                cb(false);
+            }
+        }
+    }
+}
+
+void AudioEngine::setMusicListenEnabled(bool enabled) noexcept {
+    musicListenEnabled_.store(enabled, std::memory_order_release);
+    musicMixer_.setEnabled(enabled);
+}
+
+void AudioEngine::pushMusicPcm(const int16_t* pcm, size_t samples) noexcept {
+    if (!running_.load(std::memory_order_acquire) ||
+        !musicShareActive_.load(std::memory_order_acquire) ||
+        pcm == nullptr || samples == 0) {
+        return;
+    }
+    musicTxRing_.write(pcm, samples);
 }
 
 bool AudioEngine::addUdpPeer(const std::string& ip, uint16_t port) noexcept {
@@ -380,6 +462,21 @@ void AudioEngine::rxLoop() {
 
         if (pkt.type == kPacketMeshAudio && pkt.payloadLen > 0) {
             mixer_.pushPacket(pkt.originNodeId, pkt.seq, pkt.payload.data(), pkt.payloadLen);
+        } else if (pkt.type == kPacketMeshMusic && pkt.payloadLen > 0) {
+            lastMusicRxMs_.store(steadyNowMs(), std::memory_order_release);
+            if (!musicReceivingReported_.exchange(true, std::memory_order_acq_rel)) {
+                MusicStateCallback cb;
+                {
+                    std::lock_guard<std::mutex> lock(callbackMutex_);
+                    cb = musicStateCallback_;
+                }
+                if (cb) {
+                    cb(true);
+                }
+            }
+            if (musicListenEnabled_.load(std::memory_order_acquire)) {
+                musicMixer_.pushPacket(pkt.seq, pkt.payload.data(), pkt.payloadLen);
+            }
         } else if (pkt.type == kPacketMeshControl && pkt.payloadLen > 0) {
             ControlPacketCallback cb;
             {
@@ -397,13 +494,19 @@ void AudioEngine::codecLoop() {
     using clock = std::chrono::steady_clock;
 
     std::array<int16_t, kFrameSamples> txPcm{};
+    std::array<int16_t, kFrameSamples> musicTxPcm{};
     std::array<int16_t, kFrameSamples> rxPcm{};
     std::array<uint8_t, kMaxOpusBytes> encoded{};
 
     uint16_t txSeq = 0;
     uint32_t txTimestamp = 0;
+    uint16_t musicTxSeq = 0;
+    uint32_t musicTxTimestamp = 0;
+    int musicSilenceHangover = 0;
+    int hostDuckHold = 0;
     int silentPlaybackFrames = 0;
     bool outputPaused = false;
+    bool prevMusicShare = false;
     auto lastTxTime = clock::now();
     auto nextTick = clock::now() + std::chrono::milliseconds(kFrameMs);
 
@@ -465,13 +568,15 @@ void AudioEngine::codecLoop() {
             }
         }
 
-        // --- TX Path: drain all complete 60 ms frames ---
+        // --- TX Path: drain all complete 60 ms voice frames ---
         const bool isMuted = muted_.load(std::memory_order_acquire);
+        bool localSpeakingThisTick = false;
         while (captureRing_.availableRead() >= kFrameSamples) {
             captureRing_.read(txPcm.data(), kFrameSamples);
             if (!isMuted) {
                 const bool speechActive = vad_.processFrame(txPcm.data(), kFrameSamples);
                 if (speechActive) {
+                    localSpeakingThisTick = true;
                     const int bytes = opus_.encode(
                         txPcm.data(), static_cast<int>(kFrameSamples), encoded.data(),
                         static_cast<int>(encoded.size()));
@@ -491,6 +596,41 @@ void AudioEngine::codecLoop() {
             captureRing_.skip(captureRing_.availableRead() - kFrameSamples);
         }
 
+        // --- Music TX Path: encode & send 60 ms frames when Host shares music ---
+        const bool sharingMusic = musicShareActive_.load(std::memory_order_acquire);
+        if (!sharingMusic && prevMusicShare) {
+            musicOpus_.resetEncoder();
+            musicSilenceHangover = 0;
+            hostDuckHold = 0;
+        }
+        prevMusicShare = sharingMusic;
+        if (sharingMusic) {
+            while (musicTxRing_.availableRead() >= kFrameSamples) {
+                musicTxRing_.read(musicTxPcm.data(), kFrameSamples);
+                const bool audible =
+                    MusicMixer::isFrameAudible(musicTxPcm.data(), kFrameSamples);
+                if (audible) {
+                    musicSilenceHangover = kMusicSilenceHangoverFrames;
+                } else if (musicSilenceHangover > 0) {
+                    --musicSilenceHangover;
+                }
+                if (audible || musicSilenceHangover > 0) {
+                    const int mBytes = musicOpus_.encode(
+                        musicTxPcm.data(), static_cast<int>(kFrameSamples), encoded.data(),
+                        static_cast<int>(encoded.size()));
+                    if (mBytes > 2) {
+                        meshTransport_.sendMusic(musicTxSeq++, musicTxTimestamp, encoded.data(),
+                                                 static_cast<size_t>(mBytes));
+                        lastTxTime = clock::now();
+                    }
+                }
+                musicTxTimestamp += static_cast<uint32_t>(kFrameSamples);
+            }
+            if (musicTxRing_.availableRead() > kFrameSamples * 4) {
+                musicTxRing_.skip(musicTxRing_.availableRead() - kFrameSamples);
+            }
+        }
+
         // --- Keepalive every 2500 ms when silent ---
         const auto now = clock::now();
         const auto elapsedMs =
@@ -500,7 +640,24 @@ void AudioEngine::codecLoop() {
             lastTxTime = now;
         }
 
-        // --- RX Playback Path: mix up to 4 concurrent talkers every 60 ms tick ---
+        // Check remote music timeout on transition only
+        if (musicReceivingReported_.load(std::memory_order_acquire)) {
+            const int64_t lastRx = lastMusicRxMs_.load(std::memory_order_acquire);
+            if (lastRx > 0 && steadyNowMs() - lastRx > kMusicTimeoutMs) {
+                if (musicReceivingReported_.exchange(false, std::memory_order_acq_rel)) {
+                    MusicStateCallback cb;
+                    {
+                        std::lock_guard<std::mutex> lock(callbackMutex_);
+                        cb = musicStateCallback_;
+                    }
+                    if (cb) {
+                        cb(false);
+                    }
+                }
+            }
+        }
+
+        // --- RX Playback Path: mix up to 4 concurrent talkers + auto-ducked music ---
         const bool isBt = isBluetoothRoute_.load(std::memory_order_acquire);
         if (outputWakeRequested_.exchange(false, std::memory_order_acq_rel) || isBt) {
             if (outputPaused) {
@@ -509,7 +666,34 @@ void AudioEngine::codecLoop() {
             }
         }
 
-        if (mixer_.renderFrame(rxPcm.data())) {
+        const bool remoteVoiceActive = mixer_.renderFrame(rxPcm.data());
+        if (!remoteVoiceActive) {
+            rxPcm.fill(0);
+        }
+        const bool hasAudio = musicMixer_.renderAndMix(
+            rxPcm.data(), remoteVoiceActive || localSpeakingThisTick);
+
+        if (sharingMusic) {
+            if (remoteVoiceActive) {
+                hostDuckHold = kHostDuckHoldFrames;
+            } else if (hostDuckHold > 0) {
+                --hostDuckHold;
+            }
+            const bool shouldDuck = (remoteVoiceActive || hostDuckHold > 0);
+            if (shouldDuck != remoteVoiceReported_.load(std::memory_order_acquire)) {
+                remoteVoiceReported_.store(shouldDuck, std::memory_order_release);
+                RemoteVoiceCallback cb;
+                {
+                    std::lock_guard<std::mutex> lock(callbackMutex_);
+                    cb = remoteVoiceCallback_;
+                }
+                if (cb) {
+                    cb(shouldDuck);
+                }
+            }
+        }
+
+        if (hasAudio) {
             silentPlaybackFrames = 0;
             resumeOutputIfPaused();
             playbackRing_.write(rxPcm.data(), kFrameSamples);

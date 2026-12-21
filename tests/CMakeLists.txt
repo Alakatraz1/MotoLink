@@ -48,6 +48,7 @@ add_executable(motolink_unit_tests
     ${CPP_DIR}/CryptoSession.cpp
     ${CPP_DIR}/GroupCrypto.cpp
     ${CPP_DIR}/MultiSpeakerMixer.cpp
+    ${CPP_DIR}/MusicMixer.cpp
     ${CPP_DIR}/MeshRouter.cpp
     ${CPP_DIR}/UdpTransport.cpp
     ${CPP_DIR}/VadProcessor.cpp

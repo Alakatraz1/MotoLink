@@ -10,6 +10,11 @@ enum class ConnectionMode {
     HOTSPOT_LAN
 }
 
+enum class WifiBandPreference {
+    PREFER_5GHZ,
+    FORCE_2GHZ
+}
+
 enum class NodeRole {
     NONE,
     ORIGINAL_HOST,
@@ -52,7 +57,8 @@ data class DiscoveredChannel(
     val bleL2capPsm: Int = 0,
     val lanHostIp: String? = null,
     val rssi: Int = 0,
-    val lastSeenMs: Long = System.currentTimeMillis()
+    val lastSeenMs: Long = System.currentTimeMillis(),
+    val is2GhzBand: Boolean = false
 ) {
     val maxMembers: Int
         get() = if (rideMode == RideMode.PILLION) 2 else 8
@@ -62,7 +68,8 @@ data class DiscoveredChannel(
             hopCount > 0 -> "Relay • Hop $hopCount"
             transportHint == TransportHint.HOTSPOT_LAN -> "Hotspot LAN"
             transportHint == TransportHint.BLE_RELAY -> "BT Relay"
-            else -> "Direct Wi-Fi"
+            is2GhzBand -> "Direct 2.4G"
+            else -> "Direct 5G"
         }
 }
 
@@ -78,6 +85,8 @@ data class IntercomUiState(
     val connectionState: ConnectionState = ConnectionState.IDLE,
     val rideMode: RideMode = RideMode.PILLION,
     val connectionMode: ConnectionMode = ConnectionMode.WIFI_DIRECT,
+    val wifiBand: WifiBandPreference = WifiBandPreference.PREFER_5GHZ,
+    val is5GhzSupported: Boolean = true,
     val nodeRole: NodeRole = NodeRole.NONE,
     val riderName: String = "",
     val channelName: String = "",
@@ -91,6 +100,9 @@ data class IntercomUiState(
     val isMuted: Boolean = false,
     val voxLevel: Int = 5,
     val isEncrypted: Boolean = false,
+    val isSharingMusic: Boolean = false,
+    val isHostMusicActive: Boolean = false,
+    val isMusicListenEnabled: Boolean = true,
     val isBatteryOptimizationIgnored: Boolean = false,
     val discoveredChannels: List<DiscoveredChannel> = emptyList(),
     val members: List<GroupMember> = emptyList()

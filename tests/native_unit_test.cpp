@@ -17,6 +17,7 @@
 #include "LockFreeRingBuffer.h"
 #include "MeshRouter.h"
 #include "MultiSpeakerMixer.h"
+#include "MusicMixer.h"
 #include "OpusWrapper.h"
 #include "Protocol.h"
 #include "UdpTransport.h"
@@ -661,6 +662,183 @@ void testMultiSpeakerMixerSaturatingAndReclaim() {
     std::printf("[PASS] MultiSpeakerMixer 3-talker Opus mix, clamp & idle slot reclamation\n");
 }
 
+void testMusicOpusRoundtripAndSilenceGate() {
+    motolink::OpusWrapper musicEnc;
+    CHECK(musicEnc.initMusic(motolink::kSampleRate, motolink::kChannels, motolink::kMusicOpusBitrate));
+
+    std::array<int16_t, motolink::kFrameSamples> silent{};
+    CHECK(!motolink::MusicMixer::isFrameAudible(silent.data(), silent.size()));
+
+    std::array<int16_t, motolink::kFrameSamples> musicFrame{};
+    fillSine(musicFrame.data(), musicFrame.size(), 440.0, 0.35, 0);
+    CHECK(motolink::MusicMixer::isFrameAudible(musicFrame.data(), musicFrame.size()));
+
+    std::array<uint8_t, motolink::kMaxOpusBytes> encoded{};
+    const int len = musicEnc.encode(musicFrame.data(), static_cast<int>(musicFrame.size()),
+                                    encoded.data(), static_cast<int>(encoded.size()));
+    CHECK(len > 2);
+
+    std::array<int16_t, motolink::kFrameSamples> decoded{};
+    const int decSamples = musicEnc.decode(encoded.data(), len, decoded.data(),
+                                           static_cast<int>(decoded.size()));
+    CHECK(decSamples == static_cast<int>(motolink::kFrameSamples));
+    CHECK(computeRms(decoded.data(), decoded.size()) > 0.15);
+
+    std::printf("[PASS] Music Opus 24 kbps roundtrip (%d bytes/frame) & silence gate\n", len);
+}
+
+void testFourNodeMusicMeshRelayAndAadSeparation() {
+    uint8_t masterKey[motolink::kCryptoKeyBytes]{};
+    CHECK(motolink::GroupCrypto::randomBytes(masterKey, sizeof(masterKey)));
+
+    // 4-node chain R1 <-> R2 <-> R3 <-> R4: verify kPacketMeshMusic (0x24) relays properly
+    struct NodeSim {
+        motolink::MeshRouter router;
+        std::vector<motolink::MeshRouter::DecodedPacket> received;
+    };
+    std::array<NodeSim, 4> nodes;
+    for (int i = 0; i < 4; ++i) {
+        CHECK(nodes[static_cast<size_t>(i)].router.init(
+            masterKey, static_cast<uint16_t>(i + 1), true, motolink::kDefaultGroupTtl));
+    }
+    struct Queued { int dst; int32_t link; std::vector<uint8_t> data; };
+    std::vector<Queued> q;
+
+    auto linkPair = [&](int a, int b, int32_t id) {
+        nodes[static_cast<size_t>(a)].router.addRelayLink(id);
+        nodes[static_cast<size_t>(b)].router.addRelayLink(id);
+    };
+    linkPair(0, 1, 12);
+    linkPair(1, 2, 23);
+    linkPair(2, 3, 34);
+
+    auto target = [](int src, int32_t id) -> int {
+        if (id == 12) return src == 0 ? 1 : 0;
+        if (id == 23) return src == 1 ? 2 : 1;
+        if (id == 34) return src == 2 ? 3 : 2;
+        return -1;
+    };
+
+    std::vector<uint8_t> firstWire;
+    for (int i = 0; i < 4; ++i) {
+        nodes[static_cast<size_t>(i)].router.setSendCallbacks(
+            nullptr,
+            [&, i](int32_t id, const uint8_t* d, size_t l) {
+                if (i == 0 && firstWire.empty()) firstWire.assign(d, d + l);
+                const int dst = target(i, id);
+                if (dst >= 0) q.push_back({dst, id, std::vector<uint8_t>(d, d + l)});
+            });
+    }
+
+    const uint8_t musicBytes[] = {0x41, 0x42, 0x43, 0x44, 0x45, 0x46};
+    CHECK(nodes[0].router.sendMusic(11, 960, musicBytes, sizeof(musicBytes)));
+    size_t idx = 0;
+    while (idx < q.size()) {
+        CHECK(idx < 100);
+        const auto item = q[idx++];
+        motolink::MeshRouter::DecodedPacket dec{};
+        if (nodes[static_cast<size_t>(item.dst)].router.processIncoming(
+                motolink::MeshRouter::IngressKind::Relay, item.link, nullptr,
+                item.data.data(), item.data.size(), &dec)) {
+            nodes[static_cast<size_t>(item.dst)].received.push_back(dec);
+        }
+    }
+    CHECK(nodes[1].received.size() == 1 && nodes[1].received[0].type == motolink::kPacketMeshMusic &&
+          nodes[1].received[0].hopCount == 0);
+    CHECK(nodes[2].received.size() == 1 && nodes[2].received[0].type == motolink::kPacketMeshMusic &&
+          nodes[2].received[0].hopCount == 1);
+    CHECK(nodes[3].received.size() == 1 && nodes[3].received[0].type == motolink::kPacketMeshMusic &&
+          nodes[3].received[0].hopCount == 2);
+
+    // Cross-type AAD check: flipping type 0x24 -> 0x21 must fail AEAD unlock
+    CHECK(!firstWire.empty() && firstWire[0] == motolink::kPacketMeshMusic);
+    auto spoofed = firstWire;
+    spoofed[0] = motolink::kPacketMeshAudio;
+    motolink::GroupCrypto verifier;
+    CHECK(verifier.init(masterKey, 9));
+    uint8_t outType = 0, outHop = 0;
+    uint16_t outOrig = 0, outSeq = 0;
+    uint32_t outTs = 0;
+    size_t outLen = 0;
+    std::array<uint8_t, motolink::kMaxOpusBytes> decOut{};
+    CHECK(!verifier.decryptMeshPacket(spoofed.data(), spoofed.size(), &outType, &outOrig, &outSeq,
+                                      &outTs, &outHop, decOut.data(), decOut.size(), &outLen));
+
+    std::printf("[PASS] 4-node multi-hop music mesh relay (0x24) & AAD cross-type rejection\n");
+}
+
+void testMusicMixerAutoDuckAndListenerToggle() {
+    motolink::OpusWrapper musicEnc;
+    CHECK(musicEnc.initMusic(motolink::kSampleRate, motolink::kChannels, motolink::kMusicOpusBitrate));
+
+    motolink::MusicMixer mm;
+    CHECK(mm.init(motolink::kSampleRate, motolink::kChannels));
+
+    auto pushMusicFrames = [&](uint16_t startSeq, int count) {
+        std::array<int16_t, motolink::kFrameSamples> m{};
+        std::array<uint8_t, motolink::kMaxOpusBytes> enc{};
+        for (int i = 0; i < count; ++i) {
+            fillSine(m.data(), m.size(), 330.0, 0.5,
+                     static_cast<size_t>(startSeq + i) * motolink::kFrameSamples);
+            const int len = musicEnc.encode(m.data(), static_cast<int>(m.size()),
+                                            enc.data(), static_cast<int>(enc.size()));
+            CHECK(len > 2);
+            mm.pushPacket(static_cast<uint16_t>(startSeq + i), enc.data(), static_cast<size_t>(len));
+        }
+    };
+
+    std::array<int16_t, motolink::kFrameSamples> out{};
+    // 1. No voice -> normal music gain (~0.85x)
+    pushMusicFrames(0, 4);
+    for (int f = 0; f < 3; ++f) {
+        out.fill(0);
+        CHECK(mm.renderAndMix(out.data(), false));
+    }
+    const double normalRms = computeRms(out.data(), out.size());
+    CHECK(normalRms > 0.20);
+    CHECK(std::fabs(mm.currentGain() - motolink::MusicMixer::kNormalGain) < 0.01f);
+
+    // 2. Voice active -> ducked gain (~0.20x, >10 dB drop after 20 ms attack settles)
+    pushMusicFrames(4, 2);
+    out.fill(0);
+    CHECK(mm.renderAndMix(out.data(), true));
+    out.fill(0);
+    CHECK(mm.renderAndMix(out.data(), true));
+    const double duckedRms = computeRms(out.data(), out.size());
+    const double dropDb = 20.0 * std::log10(normalRms / std::max(duckedRms, 1e-6));
+    CHECK(dropDb > 10.0);
+    CHECK(std::fabs(mm.currentGain() - motolink::MusicMixer::kDuckedGain) < 0.01f);
+
+    // 3. Hangover hold keeps music ducked right after speech ends, then smoothly restores
+    uint16_t seq = 6;
+    pushMusicFrames(seq++, 1);
+    out.fill(0);
+    CHECK(mm.renderAndMix(out.data(), false));
+    CHECK(mm.currentGain() <= motolink::MusicMixer::kDuckedGain + 0.02f);
+    for (int f = 0; f < 16; ++f) {
+        pushMusicFrames(seq++, 1);
+        out.fill(0);
+        mm.renderAndMix(out.data(), false);
+    }
+    CHECK(mm.currentGain() >= motolink::MusicMixer::kNormalGain - 0.05f);
+
+    // 4. Listener disables music -> pure voice-only output, music completely dropped
+    mm.setEnabled(false);
+    pushMusicFrames(seq, 2);
+    out.fill(0);
+    CHECK(!mm.renderAndMix(out.data(), false));
+    CHECK(computeRms(out.data(), out.size()) == 0.0);
+
+    fillSine(out.data(), out.size(), 800.0, 0.25, 0);
+    const double pureVoiceRms = computeRms(out.data(), out.size());
+    CHECK(mm.renderAndMix(out.data(), true));
+    CHECK(std::fabs(computeRms(out.data(), out.size()) - pureVoiceRms) < 1e-6);
+
+    mm.release();
+    std::printf("[PASS] MusicMixer auto-duck (%.1f dB drop), hold/restore & voice-only toggle\n",
+                dropDb);
+}
+
 }  // namespace
 
 int main() {
@@ -676,6 +854,9 @@ int main() {
     testGroupCryptoSealOpenBoxAndBlake2b();
     testFourNodeMultiHopChainAndLoopDedup();
     testMultiSpeakerMixerSaturatingAndReclaim();
+    testMusicOpusRoundtripAndSilenceGate();
+    testFourNodeMusicMeshRelayAndAadSeparation();
+    testMusicMixerAutoDuckAndListenerToggle();
     std::printf("ALL MOTOLINK NATIVE TESTS PASSED\n");
     return 0;
 }

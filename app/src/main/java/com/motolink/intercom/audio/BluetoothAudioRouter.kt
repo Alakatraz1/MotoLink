@@ -51,6 +51,7 @@ class BluetoothAudioRouter(
     private var lastRestartUptimeMs = 0L
     private var scoRetryRunnable: Runnable? = null
     private var audioFocusRequest: AudioFocusRequest? = null
+    private var musicDuckFocusRequest: AudioFocusRequest? = null
 
     private var noiseSuppressor: NoiseSuppressor? = null
     private var echoCanceler: AcousticEchoCanceler? = null
@@ -187,6 +188,7 @@ class BluetoothAudioRouter(
             Log.w(TAG, "Error restoring AudioManager mode", t)
         }
 
+        setHostMusicDucking(false)
         abandonVoiceAudioFocus()
         currentCommDeviceId = null
         scoConnectedForCurrentDevice = false
@@ -278,6 +280,35 @@ class BluetoothAudioRouter(
         } catch (_: Throwable) {
         } finally {
             echoCanceler = null
+        }
+    }
+
+    /**
+     * Gently ducks the Host's own media player (Spotify, YT Music, etc.) while a remote rider
+     * is speaking so the Host hears voice clearly over music without disturbing BT SCO.
+     */
+    fun setHostMusicDucking(duck: Boolean) {
+        try {
+            if (duck) {
+                if (musicDuckFocusRequest != null) return
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(attrs)
+                    .setOnAudioFocusChangeListener({ /* keep main BT SCO untouched */ }, mainHandler)
+                    .build()
+                musicDuckFocusRequest = req
+                audioManager.requestAudioFocus(req)
+            } else {
+                val req = musicDuckFocusRequest ?: return
+                musicDuckFocusRequest = null
+                audioManager.abandonAudioFocusRequest(req)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Host music ducking toggle failed", t)
+            if (!duck) musicDuckFocusRequest = null
         }
     }
 

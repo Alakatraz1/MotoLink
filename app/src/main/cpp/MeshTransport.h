@@ -53,6 +53,9 @@ public:
     bool sendAudio(uint16_t seq, uint32_t timestamp, const uint8_t* opus, size_t len) noexcept {
         return router_.sendAudio(seq, timestamp, opus, len);
     }
+    bool sendMusic(uint16_t seq, uint32_t timestamp, const uint8_t* opus, size_t len) noexcept {
+        return router_.sendMusic(seq, timestamp, opus, len);
+    }
     bool sendKeepalive(uint16_t seq) noexcept { return router_.sendKeepalive(seq); }
     bool sendControl(uint16_t seq, const uint8_t* payload, size_t len) noexcept {
         return router_.sendControl(seq, payload, len);

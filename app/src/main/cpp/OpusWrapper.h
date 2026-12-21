@@ -22,6 +22,7 @@ public:
     OpusWrapper& operator=(const OpusWrapper&) = delete;
 
     bool init(int sampleRate = 16000, int channels = 1, int bitrate = 16000);
+    bool initMusic(int sampleRate = 16000, int channels = 1, int bitrate = 24000);
     void release() noexcept;
 
     bool isInitialized() const noexcept { return encoder_ != nullptr && decoder_ != nullptr; }

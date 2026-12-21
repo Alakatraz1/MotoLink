@@ -38,6 +38,36 @@ bool OpusWrapper::init(int sampleRate, int channels, int bitrate) {
     return true;
 }
 
+bool OpusWrapper::initMusic(int sampleRate, int channels, int bitrate) {
+    release();
+
+    sampleRate_ = sampleRate;
+    channels_ = channels;
+
+    int err = OPUS_OK;
+    encoder_ = opus_encoder_create(sampleRate, channels, OPUS_APPLICATION_AUDIO, &err);
+    if (err != OPUS_OK || encoder_ == nullptr) {
+        release();
+        return false;
+    }
+
+    opus_encoder_ctl(encoder_, OPUS_SET_BITRATE(bitrate));
+    opus_encoder_ctl(encoder_, OPUS_SET_DTX(1));
+    opus_encoder_ctl(encoder_, OPUS_SET_INBAND_FEC(0));
+    opus_encoder_ctl(encoder_, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
+    opus_encoder_ctl(encoder_, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_WIDEBAND));
+    opus_encoder_ctl(encoder_, OPUS_SET_COMPLEXITY(4));
+    opus_encoder_ctl(encoder_, OPUS_SET_VBR(1));
+
+    decoder_ = opus_decoder_create(sampleRate, channels, &err);
+    if (err != OPUS_OK || decoder_ == nullptr) {
+        release();
+        return false;
+    }
+
+    return true;
+}
+
 void OpusWrapper::release() noexcept {
     if (encoder_ != nullptr) {
         opus_encoder_destroy(encoder_);

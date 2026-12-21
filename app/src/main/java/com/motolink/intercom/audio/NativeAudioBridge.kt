@@ -19,6 +19,12 @@ object NativeAudioBridge {
     var onNativeControlPacketListener: ((originNodeId: Int, hopCount: Int, data: ByteArray) -> Unit)? =
         null
 
+    @Volatile
+    var onNativeMusicReceivingChangedListener: ((receiving: Boolean) -> Unit)? = null
+
+    @Volatile
+    var onNativeRemoteVoiceActiveListener: ((active: Boolean) -> Unit)? = null
+
     init {
         System.loadLibrary("motolink_native")
     }
@@ -93,6 +99,12 @@ object NativeAudioBridge {
 
     fun setBluetoothRoute(isBluetooth: Boolean) = nativeSetBluetoothRoute(isBluetooth)
 
+    fun setMusicShareActive(active: Boolean) = nativeSetMusicShareActive(active)
+
+    fun setMusicListenEnabled(enabled: Boolean) = nativeSetMusicListenEnabled(enabled)
+
+    fun pushMusicPcm(samples: ShortArray, count: Int) = nativePushMusicPcm(samples, count)
+
     fun addUdpPeer(peerIp: String, port: Int): Boolean = nativeAddUdpPeer(peerIp, port)
 
     fun removeUdpPeer(peerIp: String) = nativeRemoveUdpPeer(peerIp)
@@ -139,6 +151,20 @@ object NativeAudioBridge {
         onNativeControlPacketListener?.invoke(originNodeId, hopCount, data)
     }
 
+    /** Invoked by native C++ only on transition when remote music starts or times out. */
+    @Keep
+    @JvmStatic
+    fun onNativeMusicReceivingChanged(receiving: Boolean) {
+        onNativeMusicReceivingChangedListener?.invoke(receiving)
+    }
+
+    /** Invoked by native C++ only on transition while Host shares music so local media ducks. */
+    @Keep
+    @JvmStatic
+    fun onNativeRemoteVoiceActive(active: Boolean) {
+        onNativeRemoteVoiceActiveListener?.invoke(active)
+    }
+
     private external fun nativeGenerateKeyPair(): ByteArray?
     private external fun nativeRandomBytes(length: Int): ByteArray?
     private external fun nativeBlake2bKeyed(key: ByteArray, msg: ByteArray): ByteArray?
@@ -167,6 +193,9 @@ object NativeAudioBridge {
     private external fun nativeSetMuted(muted: Boolean)
     private external fun nativeSetVadThreshold(threshold: Float)
     private external fun nativeSetBluetoothRoute(isBluetooth: Boolean)
+    private external fun nativeSetMusicShareActive(active: Boolean)
+    private external fun nativeSetMusicListenEnabled(enabled: Boolean)
+    private external fun nativePushMusicPcm(samples: ShortArray, count: Int)
     private external fun nativeAddUdpPeer(peerIp: String, port: Int): Boolean
     private external fun nativeRemoveUdpPeer(peerIp: String)
     private external fun nativeClearUdpPeers()

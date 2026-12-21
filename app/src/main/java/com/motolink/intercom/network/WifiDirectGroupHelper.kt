@@ -78,7 +78,18 @@ class WifiDirectGroupHelper(
 
     fun isSupported(): Boolean = wifiP2pManager != null
 
-    data class CreateResult(val success: Boolean, val is5Ghz: Boolean, val reason: Int)
+    fun is5GhzSupported(): Boolean = try {
+        wifiManager?.is5GHzBandSupported ?: true
+    } catch (_: Throwable) {
+        true
+    }
+
+    data class CreateResult(
+        val success: Boolean,
+        val is5Ghz: Boolean,
+        val reason: Int,
+        val frequencyMhz: Int = 0
+    )
 
     @SuppressLint("MissingPermission")
     suspend fun createHostGroup(
@@ -91,44 +102,68 @@ class WifiDirectGroupHelper(
         removeStaleGroupIfPresent(mgr, ch)
 
         var lastReason = WifiP2pManager.ERROR
+        val canUse5Ghz = prefer5Ghz && is5GhzSupported()
 
-        if (prefer5Ghz) {
-            val cfg5 = buildConfig(ssid, passphrase, use5Ghz = true)
+        if (canUse5Ghz) {
+            val cfg5 = buildConfig(ssid, passphrase, bandMode = BAND_5GHZ)
             if (cfg5 != null) {
-                for (attempt in 1..3) {
+                for (attempt in 1..2) {
                     val reason = createGroupSuspend(mgr, ch, cfg5)
                     Log.i(TAG, "5 GHz createGroup attempt $attempt -> ${reasonText(reason)}")
                     if (reason == ACTION_OK) {
-                        confirmFormedGroup(mgr, ch)
-                        return@withLock CreateResult(true, is5Ghz = true, ACTION_OK)
+                        val freq = confirmFormedGroup(mgr, ch)
+                        val actual5Ghz = if (freq > 0) freq >= 5000 else true
+                        return@withLock CreateResult(true, is5Ghz = actual5Ghz, ACTION_OK, freq)
                     }
                     lastReason = reason
                     if (reason != WifiP2pManager.BUSY && reason != WifiP2pManager.ERROR) break
-                    delay(550L)
+                    delay(500L)
                 }
             }
         }
 
-        val cfgAuto = buildConfig(ssid, passphrase, use5Ghz = false)
-        if (cfgAuto != null) {
+        // Explicit 2.4 GHz fallback for older phones / devices where 5 GHz GO fails
+        val cfg2 = buildConfig(ssid, passphrase, bandMode = BAND_2GHZ)
+        if (cfg2 != null) {
             for (attempt in 1..2) {
+                val reason = createGroupSuspend(mgr, ch, cfg2)
+                Log.i(TAG, "2.4 GHz createGroup attempt $attempt -> ${reasonText(reason)}")
+                if (reason == ACTION_OK) {
+                    val freq = confirmFormedGroup(mgr, ch)
+                    val actual5Ghz = freq >= 5000
+                    return@withLock CreateResult(true, is5Ghz = actual5Ghz, ACTION_OK, freq)
+                }
+                lastReason = reason
+                if (reason != WifiP2pManager.BUSY && reason != WifiP2pManager.ERROR) break
+                delay(500L)
+            }
+        }
+
+        val cfgAuto = buildConfig(ssid, passphrase, bandMode = BAND_AUTO)
+        if (cfgAuto != null) {
+            val attempts = if (canUse5Ghz) 1 else 2
+            for (attempt in 1..attempts) {
                 val reason = createGroupSuspend(mgr, ch, cfgAuto)
                 Log.i(TAG, "Auto-band createGroup attempt $attempt -> ${reasonText(reason)}")
                 if (reason == ACTION_OK) {
-                    confirmFormedGroup(mgr, ch)
-                    return@withLock CreateResult(true, is5Ghz = false, ACTION_OK)
+                    val freq = confirmFormedGroup(mgr, ch)
+                    val actual5Ghz = freq >= 5000
+                    return@withLock CreateResult(true, is5Ghz = actual5Ghz, ACTION_OK, freq)
                 }
                 lastReason = reason
-                delay(550L)
+                delay(500L)
             }
         }
 
         val legacyReason = createGroupSuspend(mgr, ch, null)
         Log.i(TAG, "Legacy createGroup -> ${reasonText(legacyReason)}")
-        if (legacyReason == ACTION_OK) {
-            confirmFormedGroup(mgr, ch)
-        }
-        CreateResult(legacyReason == ACTION_OK, is5Ghz = false, legacyReason)
+        val freq = if (legacyReason == ACTION_OK) confirmFormedGroup(mgr, ch) else 0
+        CreateResult(
+            success = legacyReason == ACTION_OK,
+            is5Ghz = freq >= 5000,
+            reason = if (legacyReason == ACTION_OK) ACTION_OK else lastReason,
+            frequencyMhz = freq
+        )
     }
 
     @SuppressLint("MissingPermission")
@@ -288,7 +323,7 @@ class WifiDirectGroupHelper(
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun confirmFormedGroup(mgr: WifiP2pManager, ch: WifiP2pManager.Channel) {
+    private suspend fun confirmFormedGroup(mgr: WifiP2pManager, ch: WifiP2pManager.Channel): Int {
         repeat(8) {
             val group = requestGroupInfoSuspend(mgr, ch)
             if (group != null) {
@@ -296,11 +331,12 @@ class WifiDirectGroupHelper(
                     TAG,
                     "Formed P2P group ssid=${group.networkName} freq=${group.frequency} isGO=${group.isGroupOwner}"
                 )
-                return
+                return group.frequency
             }
             delay(250L)
         }
         Log.w(TAG, "P2P group info unavailable after createGroup OK")
+        return 0
     }
 
     @SuppressLint("MissingPermission")
@@ -334,11 +370,14 @@ class WifiDirectGroupHelper(
         receiverRegistered = true
     }
 
-    private fun buildConfig(ssid: String, passphrase: String, use5Ghz: Boolean): WifiP2pConfig? {
+    private fun buildConfig(ssid: String, passphrase: String, bandMode: Int): WifiP2pConfig? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         return try {
-            val band = if (use5Ghz) WifiP2pConfig.GROUP_OWNER_BAND_5GHZ
-            else WifiP2pConfig.GROUP_OWNER_BAND_AUTO
+            val band = when (bandMode) {
+                BAND_5GHZ -> WifiP2pConfig.GROUP_OWNER_BAND_5GHZ
+                BAND_2GHZ -> WifiP2pConfig.GROUP_OWNER_BAND_2GHZ
+                else -> WifiP2pConfig.GROUP_OWNER_BAND_AUTO
+            }
             WifiP2pConfig.Builder()
                 .setNetworkName(ssid)
                 .setPassphrase(passphrase)
@@ -502,5 +541,8 @@ class WifiDirectGroupHelper(
     companion object {
         private const val TAG = "MotoLinkWifiP2p"
         const val ACTION_OK = 0
+        private const val BAND_AUTO = 0
+        private const val BAND_2GHZ = 1
+        private const val BAND_5GHZ = 2
     }
 }

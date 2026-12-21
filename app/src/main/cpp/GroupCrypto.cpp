@@ -41,11 +41,12 @@ bool deriveBoxKey(const uint8_t localSecret[kCryptoKeyBytes],
 }
 
 void buildAudioAad(uint8_t aad[kMeshAudioAadBytes],
+                   uint8_t type,
                    uint16_t originNodeId,
                    uint16_t seq,
                    uint32_t timestamp,
                    uint32_t counter) noexcept {
-    aad[0] = kPacketMeshAudio;
+    aad[0] = type;
     writeU16BE(aad + 1, originNodeId);
     writeU16BE(aad + 3, seq);
     writeU32BE(aad + 5, timestamp);
@@ -214,7 +215,44 @@ size_t GroupCrypto::encryptMeshAudio(uint16_t seq,
         encodeMeshAudioHeader(outBuf, localNodeId_, seq, timestamp, ttl, 0, counter);
 
     uint8_t aad[kMeshAudioAadBytes]{};
-    buildAudioAad(aad, localNodeId_, seq, timestamp, counter);
+    buildAudioAad(aad, kPacketMeshAudio, localNodeId_, seq, timestamp, counter);
+
+    uint8_t nonce[kCryptoNonceBytes]{};
+    buildNonce(nonce, txSalt_, counter);
+
+    crypto_aead_lock(outBuf + hdrLen,
+                     outBuf + hdrLen + opusLen,
+                     txKey_,
+                     nonce,
+                     aad,
+                     sizeof(aad),
+                     opus,
+                     opusLen);
+    return totalLen;
+}
+
+size_t GroupCrypto::encryptMeshMusic(uint16_t seq,
+                                     uint32_t timestamp,
+                                     uint8_t ttl,
+                                     const uint8_t* opus,
+                                     size_t opusLen,
+                                     uint8_t* outBuf,
+                                     size_t maxOut) noexcept {
+    if (!initialized_ || opus == nullptr || outBuf == nullptr || opusLen == 0 ||
+        opusLen > kMaxOpusBytes || txCounter_ == 0) {
+        return 0;
+    }
+    const size_t totalLen = kMeshAudioHeaderBytes + opusLen + kCryptoMacBytes;
+    if (totalLen > maxOut) {
+        return 0;
+    }
+
+    const uint32_t counter = txCounter_++;
+    const size_t hdrLen =
+        encodeMeshMusicHeader(outBuf, localNodeId_, seq, timestamp, ttl, 0, counter);
+
+    uint8_t aad[kMeshAudioAadBytes]{};
+    buildAudioAad(aad, kPacketMeshMusic, localNodeId_, seq, timestamp, counter);
 
     uint8_t nonce[kCryptoNonceBytes]{};
     buildNonce(nonce, txSalt_, counter);
@@ -334,12 +372,12 @@ bool GroupCrypto::decryptMeshPacket(const uint8_t* packet,
     const uint8_t* macPtr = cipherPtr + cipherLen;
 
     int ok = -1;
-    if (hdr.type == kPacketMeshAudio) {
+    if (hdr.type == kPacketMeshAudio || hdr.type == kPacketMeshMusic) {
         if (cipherLen == 0 || cipherLen > maxPayload || outPayload == nullptr) {
             return false;
         }
         uint8_t aad[kMeshAudioAadBytes]{};
-        buildAudioAad(aad, hdr.originNodeId, hdr.seq, hdr.timestamp, hdr.counter);
+        buildAudioAad(aad, hdr.type, hdr.originNodeId, hdr.seq, hdr.timestamp, hdr.counter);
         ok = crypto_aead_unlock(outPayload, macPtr, peer->key, nonce, aad, sizeof(aad),
                                 cipherPtr, cipherLen);
     } else if (hdr.type == kPacketMeshKeepalive) {

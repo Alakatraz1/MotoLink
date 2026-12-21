@@ -191,6 +191,27 @@ bool MeshRouter::sendAudio(uint16_t seq,
     return true;
 }
 
+bool MeshRouter::sendMusic(uint16_t seq,
+                           uint32_t timestamp,
+                           const uint8_t* opus,
+                           size_t opusLen) noexcept {
+    if (!initialized_) {
+        return false;
+    }
+    std::array<uint8_t, kMaxMeshPacketBytes> packet{};
+    size_t len = 0;
+    {
+        std::lock_guard<std::mutex> lock(txCryptoMutex_);
+        len = crypto_.encryptMeshMusic(seq, timestamp, defaultTtl_, opus, opusLen,
+                                       packet.data(), packet.size());
+    }
+    if (len == 0) {
+        return false;
+    }
+    fanOut(packet.data(), len, false, IngressKind::Udp, 0, nullptr);
+    return true;
+}
+
 bool MeshRouter::sendKeepalive(uint16_t seq) noexcept {
     if (!initialized_) {
         return false;
@@ -419,7 +440,7 @@ bool MeshRouter::processIncoming(IngressKind kind,
         std::memcpy(fwd.data(), rawPacket, rawLen);
         const uint8_t nextTtl = static_cast<uint8_t>(hdr.ttl - 1);
         const uint8_t nextHop = static_cast<uint8_t>(hdr.hopCount < 255 ? hdr.hopCount + 1 : 255);
-        if (hdr.type == kPacketMeshAudio) {
+        if (hdr.type == kPacketMeshAudio || hdr.type == kPacketMeshMusic) {
             fwd[kMeshAudioTtlOffset] = nextTtl;
             fwd[kMeshAudioHopOffset] = nextHop;
         } else {

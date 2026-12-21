@@ -97,7 +97,8 @@ class ChannelBeaconManager(
         epoch: Int,
         bleL2capPsm: Int,
         lowPower: Boolean,
-        connectionMode: ConnectionMode = ConnectionMode.WIFI_DIRECT
+        connectionMode: ConnectionMode = ConnectionMode.WIFI_DIRECT,
+        is2GhzBand: Boolean = false
     ) {
         stopAdvertising()
         if (!PermissionHelper.hasBluetoothAdvertise(appContext)) return
@@ -112,7 +113,8 @@ class ChannelBeaconManager(
                 GroupAuthProtocol.packFlags(
                     rideMode = rideMode,
                     role = role,
-                    isHotspotLan = (connectionMode == ConnectionMode.HOTSPOT_LAN)
+                    isHotspotLan = (connectionMode == ConnectionMode.HOTSPOT_LAN),
+                    is2GhzBand = is2GhzBand
                 ).toByte()
             )
             putInt(groupId)
@@ -252,7 +254,8 @@ class ChannelBeaconManager(
             transportHint = TransportHint.HOTSPOT_LAN,
             bleL2capPsm = beacon.bleL2capPsm,
             lanHostIp = senderIp,
-            lastSeenMs = System.currentTimeMillis()
+            lastSeenMs = System.currentTimeMillis(),
+            is2GhzBand = beacon.is2GhzBand
         )
         channels[key] = channel
         emitChannels()
@@ -282,6 +285,7 @@ class ChannelBeaconManager(
 
         val (rideMode, role) = GroupAuthProtocol.unpackFlags(flags)
         val isHotspotLan = GroupAuthProtocol.isHotspotLanFlag(flags)
+        val is2GhzBand = GroupAuthProtocol.is2GhzBandFlag(flags)
 
         // Separate Manufacturer ID for scan response avoids Android SparseArray overwrite bug.
         var name = "MotoLink-${String.format("%04X", groupId and 0xFFFF)}"
@@ -325,7 +329,8 @@ class ChannelBeaconManager(
             bleDeviceAddress = address,
             bleL2capPsm = psm,
             rssi = result.rssi,
-            lastSeenMs = System.currentTimeMillis()
+            lastSeenMs = System.currentTimeMillis(),
+            is2GhzBand = is2GhzBand
         )
         emitChannels()
     }
@@ -400,7 +405,8 @@ class ChannelBeaconManager(
                         ?: entries.maxOf { it.bleL2capPsm },
                     lanHostIp = lanEntry?.lanHostIp,
                     rssi = bleEntry?.rssi ?: entries.maxOf { it.rssi },
-                    lastSeenMs = entries.maxOf { it.lastSeenMs }
+                    lastSeenMs = entries.maxOf { it.lastSeenMs },
+                    is2GhzBand = entries.any { it.is2GhzBand }
                 )
             }
 

@@ -15,6 +15,8 @@ jclass gBridgeClass = nullptr;
 jmethodID gOnSessionReopenedMethod = nullptr;
 jmethodID gOnRelayTxMethod = nullptr;
 jmethodID gOnControlPacketMethod = nullptr;
+jmethodID gOnMusicReceivingMethod = nullptr;
+jmethodID gOnRemoteVoiceMethod = nullptr;
 
 motolink::AudioEngine& engine() {
     static motolink::AudioEngine instance;
@@ -55,7 +57,8 @@ private:
 void ensureBridgeCallbacksCached(JNIEnv* env, jobject thiz) {
     std::lock_guard<std::mutex> lock(gCallbackRefMutex);
     if (gBridgeClass != nullptr && gOnSessionReopenedMethod != nullptr &&
-        gOnRelayTxMethod != nullptr && gOnControlPacketMethod != nullptr) {
+        gOnRelayTxMethod != nullptr && gOnControlPacketMethod != nullptr &&
+        gOnMusicReceivingMethod != nullptr && gOnRemoteVoiceMethod != nullptr) {
         return;
     }
     jclass localClass = env->GetObjectClass(thiz);
@@ -83,6 +86,16 @@ void ensureBridgeCallbacksCached(JNIEnv* env, jobject thiz) {
     if (gOnControlPacketMethod == nullptr) {
         gOnControlPacketMethod =
             env->GetStaticMethodID(gBridgeClass, "onNativeControlPacket", "(II[B)V");
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    if (gOnMusicReceivingMethod == nullptr) {
+        gOnMusicReceivingMethod =
+            env->GetStaticMethodID(gBridgeClass, "onNativeMusicReceivingChanged", "(Z)V");
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    if (gOnRemoteVoiceMethod == nullptr) {
+        gOnRemoteVoiceMethod =
+            env->GetStaticMethodID(gBridgeClass, "onNativeRemoteVoiceActive", "(Z)V");
         if (env->ExceptionCheck()) env->ExceptionClear();
     }
 }
@@ -152,6 +165,38 @@ void notifyControlPacket(uint16_t originNodeId,
     env->DeleteLocalRef(arr);
 }
 
+void notifyMusicReceivingChanged(bool receiving) {
+    jclass cls = nullptr;
+    jmethodID mid = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gCallbackRefMutex);
+        cls = gBridgeClass;
+        mid = gOnMusicReceivingMethod;
+    }
+    if (cls == nullptr || mid == nullptr) return;
+    ScopedJniEnv scoped;
+    JNIEnv* env = scoped.get();
+    if (env == nullptr) return;
+    env->CallStaticVoidMethod(cls, mid, receiving ? JNI_TRUE : JNI_FALSE);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+void notifyRemoteVoiceActive(bool active) {
+    jclass cls = nullptr;
+    jmethodID mid = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gCallbackRefMutex);
+        cls = gBridgeClass;
+        mid = gOnRemoteVoiceMethod;
+    }
+    if (cls == nullptr || mid == nullptr) return;
+    ScopedJniEnv scoped;
+    JNIEnv* env = scoped.get();
+    if (env == nullptr) return;
+    env->CallStaticVoidMethod(cls, mid, active ? JNI_TRUE : JNI_FALSE);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
 void wipeBytes(uint8_t* buf, size_t len) noexcept {
     volatile uint8_t* p = buf;
     for (size_t i = 0; i < len; ++i) {
@@ -167,6 +212,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
     engine().setSessionReopenedCallback(notifySessionReopened);
     engine().setRelayTxCallback(notifyRelayTx);
     engine().setControlPacketCallback(notifyControlPacket);
+    engine().setMusicStateCallback(notifyMusicReceivingChanged);
+    engine().setRemoteVoiceCallback(notifyRemoteVoiceActive);
     return JNI_VERSION_1_6;
 }
 
@@ -409,6 +456,41 @@ JNIEXPORT void JNICALL
 Java_com_motolink_intercom_audio_NativeAudioBridge_nativeSetBluetoothRoute(
     JNIEnv* /*env*/, jobject /*thiz*/, jboolean isBluetooth) {
     engine().setBluetoothRoute(isBluetooth == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_motolink_intercom_audio_NativeAudioBridge_nativeSetMusicShareActive(
+    JNIEnv* /*env*/, jobject /*thiz*/, jboolean active) {
+    engine().setMusicShareActive(active == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_motolink_intercom_audio_NativeAudioBridge_nativeSetMusicListenEnabled(
+    JNIEnv* /*env*/, jobject /*thiz*/, jboolean enabled) {
+    engine().setMusicListenEnabled(enabled == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_motolink_intercom_audio_NativeAudioBridge_nativePushMusicPcm(
+    JNIEnv* env, jobject /*thiz*/, jshortArray samples, jint count) {
+    if (samples == nullptr || count <= 0) {
+        return;
+    }
+    const jsize arrLen = env->GetArrayLength(samples);
+    const jint clamped = count < arrLen ? count : arrLen;
+    if (clamped <= 0) {
+        return;
+    }
+    constexpr jint kStackMax = 2048;
+    if (clamped <= kStackMax) {
+        int16_t buf[kStackMax]{};
+        env->GetShortArrayRegion(samples, 0, clamped, reinterpret_cast<jshort*>(buf));
+        engine().pushMusicPcm(buf, static_cast<size_t>(clamped));
+    } else {
+        std::vector<int16_t> buf(static_cast<size_t>(clamped));
+        env->GetShortArrayRegion(samples, 0, clamped, reinterpret_cast<jshort*>(buf.data()));
+        engine().pushMusicPcm(buf.data(), buf.size());
+    }
 }
 
 JNIEXPORT jboolean JNICALL

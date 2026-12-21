@@ -1,6 +1,8 @@
 package com.motolink.intercom
 
+import android.app.Activity
 import android.content.Context
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.text.InputFilter
@@ -26,6 +28,7 @@ import com.motolink.intercom.model.DiscoveredChannel
 import com.motolink.intercom.model.IntercomUiState
 import com.motolink.intercom.model.NodeRole
 import com.motolink.intercom.model.RideMode
+import com.motolink.intercom.model.WifiBandPreference
 import com.motolink.intercom.service.IntercomService
 import com.motolink.intercom.util.BatteryOptimizationHelper
 import com.motolink.intercom.util.PermissionHelper
@@ -40,8 +43,21 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private var selectedRideMode = RideMode.PILLION
     private var selectedConnMode = ConnectionMode.WIFI_DIRECT
+    private var selectedWifiBand = WifiBandPreference.PREFER_5GHZ
+    private var deviceSupports5Ghz = true
     private var pendingAction: (() -> Unit)? = null
     private var lastRenderedChannelsSignature: String = ""
+
+    private val musicCaptureLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            IntercomService.startMusicShare(this, result.resultCode, data)
+        } else {
+            Toast.makeText(this, "Music sharing cancelled", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -96,10 +112,26 @@ class MainActivity : AppCompatActivity() {
             updateToggleUis()
         }
 
+        binding.btnBand5Ghz.setOnClickListener {
+            if (deviceSupports5Ghz) {
+                selectedWifiBand = WifiBandPreference.PREFER_5GHZ
+                updateToggleUis()
+            } else {
+                Toast.makeText(this, "5 GHz Wi-Fi not supported on this phone", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        binding.btnBand2Ghz.setOnClickListener {
+            selectedWifiBand = WifiBandPreference.FORCE_2GHZ
+            updateToggleUis()
+        }
+
         binding.btnHostRide.setOnClickListener {
             val name = saveAndReadRiderName()
             runWithPermissions {
-                IntercomService.startHost(this, selectedRideMode, selectedConnMode, name)
+                IntercomService.startHost(
+                    this, selectedRideMode, selectedConnMode, selectedWifiBand, name
+                )
             }
         }
 
@@ -120,6 +152,26 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnMuteMic.setOnClickListener {
             IntercomService.sendCommand(this, IntercomService.ACTION_TOGGLE_MUTE)
+        }
+
+        binding.btnMusicAction.setOnClickListener {
+            val state = IntercomService.uiState.value
+            val isHostRole = state.nodeRole == NodeRole.ORIGINAL_HOST ||
+                state.nodeRole == NodeRole.INTERIM_HOST
+            if (isHostRole) {
+                if (state.isSharingMusic) {
+                    IntercomService.sendCommand(this, IntercomService.ACTION_STOP_MUSIC_SHARE)
+                } else {
+                    val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+                    if (mpm != null) {
+                        musicCaptureLauncher.launch(mpm.createScreenCaptureIntent())
+                    } else {
+                        Toast.makeText(this, "Music sharing unavailable on this phone", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } else {
+                IntercomService.sendCommand(this, IntercomService.ACTION_TOGGLE_MUSIC_LISTEN)
+            }
         }
 
         binding.btnDisconnect.setOnClickListener {
@@ -201,6 +253,14 @@ class MainActivity : AppCompatActivity() {
 
         binding.tvStatusMessage.text = state.statusMessage
 
+        if (deviceSupports5Ghz != state.is5GhzSupported) {
+            deviceSupports5Ghz = state.is5GhzSupported
+            if (!deviceSupports5Ghz) {
+                selectedWifiBand = WifiBandPreference.FORCE_2GHZ
+            }
+            updateToggleUis()
+        }
+
         when (state.connectionState) {
             ConnectionState.IDLE, ConnectionState.ERROR -> {
                 binding.panelDisconnected.visibility = View.VISIBLE
@@ -281,6 +341,34 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     binding.btnMuteMic.setText(R.string.btn_mute_mic)
                     binding.btnMuteMic.setBackgroundResource(R.drawable.bg_btn_green)
+                }
+
+                val isHostRole = state.nodeRole == NodeRole.ORIGINAL_HOST ||
+                    state.nodeRole == NodeRole.INTERIM_HOST
+                if (isHostRole) {
+                    if (state.isSharingMusic) {
+                        binding.btnMusicAction.setText(R.string.btn_stop_music)
+                        binding.btnMusicAction.setBackgroundResource(R.drawable.bg_btn_amber)
+                        binding.tvMusicStatus.text = "Sharing music • Auto-ducks when riders talk"
+                    } else {
+                        binding.btnMusicAction.setText(R.string.btn_share_music)
+                        binding.btnMusicAction.setBackgroundResource(R.drawable.bg_btn_blue)
+                        binding.tvMusicStatus.text = "Play Spotify / YT Music & tap to share"
+                    }
+                } else {
+                    if (state.isMusicListenEnabled) {
+                        binding.btnMusicAction.setText(R.string.btn_music_listen_on)
+                        binding.btnMusicAction.setBackgroundResource(R.drawable.bg_toggle_selected)
+                        binding.tvMusicStatus.text = if (state.isHostMusicActive) {
+                            "Host music active • Auto-ducks on voice"
+                        } else {
+                            "Ready for host music • Auto-ducks on voice"
+                        }
+                    } else {
+                        binding.btnMusicAction.setText(R.string.btn_music_listen_off)
+                        binding.btnMusicAction.setBackgroundResource(R.drawable.bg_toggle_unselected)
+                        binding.tvMusicStatus.text = "Voice-only mode (music muted locally)"
+                    }
                 }
 
                 val expectedProgress = (state.voxLevel - 1).coerceIn(0, 9)
@@ -423,6 +511,23 @@ class MainActivity : AppCompatActivity() {
         )
         binding.btnModeHotspot.setTextColor(
             ContextCompat.getColor(this, if (!isWifiDirect) R.color.text_primary else R.color.text_secondary)
+        )
+
+        binding.rowWifiBand.visibility = if (isWifiDirect) View.VISIBLE else View.GONE
+        val is5Ghz = selectedWifiBand == WifiBandPreference.PREFER_5GHZ && deviceSupports5Ghz
+        binding.btnBand5Ghz.isEnabled = deviceSupports5Ghz
+        binding.btnBand5Ghz.alpha = if (deviceSupports5Ghz) 1.0f else 0.4f
+        binding.btnBand5Ghz.setBackgroundResource(
+            if (is5Ghz) R.drawable.bg_toggle_selected else R.drawable.bg_toggle_unselected
+        )
+        binding.btnBand5Ghz.setTextColor(
+            ContextCompat.getColor(this, if (is5Ghz) R.color.text_primary else R.color.text_secondary)
+        )
+        binding.btnBand2Ghz.setBackgroundResource(
+            if (!is5Ghz) R.drawable.bg_toggle_selected else R.drawable.bg_toggle_unselected
+        )
+        binding.btnBand2Ghz.setTextColor(
+            ContextCompat.getColor(this, if (!is5Ghz) R.color.text_primary else R.color.text_secondary)
         )
     }
 

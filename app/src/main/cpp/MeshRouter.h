@@ -74,6 +74,10 @@ public:
                    uint32_t timestamp,
                    const uint8_t* opus,
                    size_t opusLen) noexcept;
+    bool sendMusic(uint16_t seq,
+                   uint32_t timestamp,
+                   const uint8_t* opus,
+                   size_t opusLen) noexcept;
     bool sendKeepalive(uint16_t seq) noexcept;
     bool sendControl(uint16_t seq, const uint8_t* payload, size_t payloadLen) noexcept;
 

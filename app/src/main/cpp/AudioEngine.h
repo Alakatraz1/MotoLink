@@ -13,6 +13,7 @@
 #include "LockFreeRingBuffer.h"
 #include "MeshTransport.h"
 #include "MultiSpeakerMixer.h"
+#include "MusicMixer.h"
 #include "OpusWrapper.h"
 #include "Protocol.h"
 #include "VadProcessor.h"
@@ -35,6 +36,8 @@ public:
     using RelayTxCallback = std::function<void(int32_t, const uint8_t*, size_t)>;
     using ControlPacketCallback =
         std::function<void(uint16_t, uint8_t, const uint8_t*, size_t)>;
+    using MusicStateCallback = std::function<void(bool)>;
+    using RemoteVoiceCallback = std::function<void(bool)>;
 
     AudioEngine();
     ~AudioEngine();
@@ -45,6 +48,8 @@ public:
     void setSessionReopenedCallback(SessionReopenedCallback cb);
     void setRelayTxCallback(RelayTxCallback cb);
     void setControlPacketCallback(ControlPacketCallback cb);
+    void setMusicStateCallback(MusicStateCallback cb);
+    void setRemoteVoiceCallback(RemoteVoiceCallback cb);
 
     bool startGroup(uint16_t bindPort,
                     float vadThreshold,
@@ -58,6 +63,10 @@ public:
     void setMuted(bool muted) noexcept;
     void setVadThreshold(float threshold) noexcept;
     void setBluetoothRoute(bool isBluetooth) noexcept;
+
+    void setMusicShareActive(bool active) noexcept;
+    void setMusicListenEnabled(bool enabled) noexcept;
+    void pushMusicPcm(const int16_t* pcm, size_t samples) noexcept;
 
     bool addUdpPeer(const std::string& ip, uint16_t port) noexcept;
     void removeUdpPeer(const std::string& ip) noexcept;
@@ -124,16 +133,21 @@ private:
     std::mutex lifecycleMutex_;
     LockFreeRingBuffer<int16_t, kRingCapacity> captureRing_;
     LockFreeRingBuffer<int16_t, kRingCapacity> playbackRing_;
+    LockFreeRingBuffer<int16_t, kRingCapacity> musicTxRing_;
 
     VadProcessor vad_{kSampleRate};
     OpusWrapper opus_;
+    OpusWrapper musicOpus_;
     MultiSpeakerMixer mixer_;
+    MusicMixer musicMixer_;
     MeshTransport meshTransport_;
 
     std::mutex callbackMutex_;
     SessionReopenedCallback sessionReopenedCallback_;
     RelayTxCallback relayTxCallback_;
     ControlPacketCallback controlPacketCallback_;
+    MusicStateCallback musicStateCallback_;
+    RemoteVoiceCallback remoteVoiceCallback_;
 
     std::mutex streamMutex_;
     std::shared_ptr<oboe::AudioStream> inputStream_;
@@ -148,6 +162,11 @@ private:
     std::atomic<bool> isBluetoothRoute_{false};
     std::atomic<bool> outputWakeRequested_{false};
     std::atomic<bool> needsStreamRestart_{false};
+    std::atomic<bool> musicShareActive_{false};
+    std::atomic<bool> musicListenEnabled_{true};
+    std::atomic<bool> musicReceivingReported_{false};
+    std::atomic<bool> remoteVoiceReported_{false};
+    std::atomic<int64_t> lastMusicRxMs_{0};
     std::atomic<int32_t> inputSessionId_{0};
     std::atomic<uint32_t> ctrlSeq_{0};
 

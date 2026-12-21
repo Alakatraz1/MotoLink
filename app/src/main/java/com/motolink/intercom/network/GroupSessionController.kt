@@ -10,6 +10,7 @@ import com.motolink.intercom.model.GroupMember
 import com.motolink.intercom.model.NodeRole
 import com.motolink.intercom.model.RideMode
 import com.motolink.intercom.model.TransportHint
+import com.motolink.intercom.model.WifiBandPreference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -68,12 +69,14 @@ class GroupSessionController(
             primaryPeerIp: String?
         )
         fun onError(message: String)
+        fun onRemoteMusicStateChanged(active: Boolean) {}
     }
 
     private data class GroupCredentials(
         val groupId: Int,
         val rideMode: RideMode,
         val connectionMode: ConnectionMode,
+        val wifiBand: WifiBandPreference,
         val channelName: String,
         val pin: String,
         val groupMasterKey: ByteArray,
@@ -124,6 +127,10 @@ class GroupSessionController(
     @Volatile
     private var activeConnectionMode: ConnectionMode = ConnectionMode.WIFI_DIRECT
     @Volatile
+    private var activeIs2GhzBand: Boolean = false
+    @Volatile
+    private var hostMusicSharingActive: Boolean = false
+    @Volatile
     private var isDiscoveringForUi: Boolean = false
     @Volatile
     private var isReconnecting: Boolean = false
@@ -158,6 +165,17 @@ class GroupSessionController(
         }
     }
 
+    fun is5GhzSupported(): Boolean = wifiDirectHelper.is5GhzSupported()
+
+    fun broadcastMusicState(active: Boolean) {
+        hostMusicSharingActive = active
+        if (engineStarted) {
+            runCatching {
+                NativeAudioBridge.sendControlPacket(GroupAuthProtocol.encodeMusicState(active))
+            }
+        }
+    }
+
     /** Called by IntercomService once native MeshTransport is fully open and ready for links. */
     fun onAudioEngineReady() {
         val c = creds ?: return
@@ -180,17 +198,26 @@ class GroupSessionController(
                 sendMemberHello()
             }
         }
+        if (hostMusicSharingActive &&
+            (localRole == NodeRole.ORIGINAL_HOST || localRole == NodeRole.INTERIM_HOST)
+        ) {
+            NativeAudioBridge.sendControlPacket(GroupAuthProtocol.encodeMusicState(true))
+        }
     }
 
     fun startHost(
         rideMode: RideMode,
         connectionMode: ConnectionMode,
+        wifiBand: WifiBandPreference,
         rawChannelName: String,
         rawRiderName: String
     ) {
         stop()
         val gen = sessionGen.get()
         activeConnectionMode = connectionMode
+        val effectivePrefer5Ghz =
+            wifiBand == WifiBandPreference.PREFER_5GHZ && wifiDirectHelper.is5GhzSupported()
+        activeIs2GhzBand = !effectivePrefer5Ghz
         localRiderName = GroupAuthProtocol.sanitizeName(rawRiderName, "Host")
         val channelName = GroupAuthProtocol.sanitizeName(rawChannelName, localRiderName)
 
@@ -217,6 +244,7 @@ class GroupSessionController(
             groupId = groupId,
             rideMode = rideMode,
             connectionMode = connectionMode,
+            wifiBand = if (effectivePrefer5Ghz) WifiBandPreference.PREFER_5GHZ else WifiBandPreference.FORCE_2GHZ,
             channelName = channelName,
             pin = pin,
             groupMasterKey = masterKey,
@@ -241,7 +269,9 @@ class GroupSessionController(
             if (connectionMode == ConnectionMode.WIFI_DIRECT) {
                 val ssid = GroupAuthProtocol.wifiDirectSsid(groupId)
                 val pass = GroupAuthProtocol.wifiDirectPassphrase(groupId, pin)
-                val res = wifiDirectHelper.createHostGroup(ssid, pass, prefer5Ghz = true)
+                val res = wifiDirectHelper.createHostGroup(
+                    ssid, pass, prefer5Ghz = effectivePrefer5Ghz
+                )
                 if (gen != sessionGen.get()) return@launch
                 if (!res.success) {
                     callbacks.onError(
@@ -249,6 +279,7 @@ class GroupSessionController(
                     )
                     return@launch
                 }
+                activeIs2GhzBand = !res.is5Ghz
             }
 
             // Start UDP auth & LAN beacon listener immediately (MIUI-safe: no broadcast reliance)
@@ -261,10 +292,15 @@ class GroupSessionController(
             refreshAdvertising(lowPower = false, psmOverride = psm)
             startLanBeaconTxLoop(gen)
 
-            val readyMsg = if (rideMode == RideMode.GROUP) {
-                "Group ready • Share PIN $pin with riders"
+            val bandLabel = if (connectionMode == ConnectionMode.WIFI_DIRECT) {
+                if (activeIs2GhzBand) "2.4 GHz" else "5 GHz"
             } else {
-                "Hosting • Share PIN $pin with pillion"
+                "Hotspot LAN"
+            }
+            val readyMsg = if (rideMode == RideMode.GROUP) {
+                "Group ready ($bandLabel) • Share PIN $pin"
+            } else {
+                "Hosting ($bandLabel) • Share PIN $pin"
             }
             callbacks.onStateChanged(ConnectionState.HOSTING, readyMsg)
         }
@@ -366,33 +402,39 @@ class GroupSessionController(
             }
 
             // 2. Wi-Fi Direct association + UDP auth on the group owner IP
+            var skippedIncompatible5Ghz = false
             if (responseBytes == null &&
                 channel.transportHint == TransportHint.WIFI_DIRECT &&
                 activeConnectionMode == ConnectionMode.WIFI_DIRECT &&
                 effectivePin != null &&
                 wifiDirectHelper.isWifiEnabled()
             ) {
-                val ssid = GroupAuthProtocol.wifiDirectSsid(targetGroupId)
-                val pass = GroupAuthProtocol.wifiDirectPassphrase(targetGroupId, effectivePin)
-                val goIp = wifiDirectHelper.connectToHost(ssid, pass, timeoutMs = 15_000L) { msg ->
-                    if (gen == sessionGen.get() && rejoinCreds == null) {
-                        callbacks.onStateChanged(ConnectionState.CONNECTING, msg)
-                    }
-                }
-                if (gen != sessionGen.get()) return false
-                if (!goIp.isNullOrBlank()) {
-                    if (rejoinCreds == null) {
-                        callbacks.onStateChanged(
-                            ConnectionState.CONNECTING,
-                            "Authenticating with \"${channel.channelName}\"…"
-                        )
-                    }
-                    responseBytes = sendUdpJoinRequest(goIp, reqBytes)
-                    if (responseBytes != null) {
-                        connectedUdpIp = goIp
-                    }
+                if (!wifiDirectHelper.is5GhzSupported() && !channel.is2GhzBand) {
+                    skippedIncompatible5Ghz = true
+                    Log.w(TAG, "Local phone is 2.4 GHz-only while host advertises 5 GHz — trying BLE fallback")
                 } else {
-                    Log.w(TAG, "Wi-Fi Direct connectToHost returned null for ${channel.channelName}")
+                    val ssid = GroupAuthProtocol.wifiDirectSsid(targetGroupId)
+                    val pass = GroupAuthProtocol.wifiDirectPassphrase(targetGroupId, effectivePin)
+                    val goIp = wifiDirectHelper.connectToHost(ssid, pass, timeoutMs = 15_000L) { msg ->
+                        if (gen == sessionGen.get() && rejoinCreds == null) {
+                            callbacks.onStateChanged(ConnectionState.CONNECTING, msg)
+                        }
+                    }
+                    if (gen != sessionGen.get()) return false
+                    if (!goIp.isNullOrBlank()) {
+                        if (rejoinCreds == null) {
+                            callbacks.onStateChanged(
+                                ConnectionState.CONNECTING,
+                                "Authenticating with \"${channel.channelName}\"…"
+                            )
+                        }
+                        responseBytes = sendUdpJoinRequest(goIp, reqBytes)
+                        if (responseBytes != null) {
+                            connectedUdpIp = goIp
+                        }
+                    } else {
+                        Log.w(TAG, "Wi-Fi Direct connectToHost returned null for ${channel.channelName}")
+                    }
                 }
             }
 
@@ -431,9 +473,12 @@ class GroupSessionController(
                         "lanIp=${channel.lanHostIp}, blePsm=${channel.bleL2capPsm}, mode=$activeConnectionMode)"
                 )
                 if (rejoinCreds == null) {
-                    callbacks.onError(
+                    val errMsg = if (skippedIncompatible5Ghz) {
+                        "Host is on 5 GHz (unsupported by this phone). Ask Host to tap 2.4 GHz or use Hotspot LAN."
+                    } else {
                         "Could not reach \"${channel.channelName}\". Move closer or try Hotspot LAN."
-                    )
+                    }
+                    callbacks.onError(errMsg)
                 }
                 return false
             }
@@ -460,12 +505,14 @@ class GroupSessionController(
                 groupId = grant.groupId,
                 rideMode = grant.rideMode,
                 connectionMode = activeConnectionMode,
+                wifiBand = if (channel.is2GhzBand) WifiBandPreference.FORCE_2GHZ else WifiBandPreference.PREFER_5GHZ,
                 channelName = grant.channelName,
                 pin = grant.pin,
                 groupMasterKey = grant.groupMasterKey,
                 localNodeId = grant.assignedNodeId,
                 originalHostId = grant.originalHostId
             )
+            activeIs2GhzBand = channel.is2GhzBand
             creds = newCreds
             localRole = if (isReturningOriginalHost) NodeRole.ORIGINAL_HOST else NodeRole.MEMBER
             currentHostId = if (isReturningOriginalHost) grant.originalHostId else grant.currentHostId
@@ -593,6 +640,8 @@ class GroupSessionController(
         epoch = 1
         localHopCount = 0
         engineStarted = false
+        activeIs2GhzBand = false
+        hostMusicSharingActive = false
         isDiscoveringForUi = false
         isReconnecting = false
     }
@@ -683,7 +732,8 @@ class GroupSessionController(
                         memberCount = members.size.coerceAtLeast(1),
                         epoch = epoch,
                         bleL2capPsm = relayManager.l2capPsm,
-                        channelName = c.channelName
+                        channelName = c.channelName,
+                        is2GhzBand = activeIs2GhzBand
                     )
                     val bytes = GroupAuthProtocol.encodeLanBeacon(beacon)
                     sendBroadcast(sock, bytes)
@@ -945,7 +995,10 @@ class GroupSessionController(
                     if (gen != sessionGen.get() || localRole != NodeRole.INTERIM_HOST) return@launch
                     val ssid = GroupAuthProtocol.wifiDirectSsid(c.groupId)
                     val pass = GroupAuthProtocol.wifiDirectPassphrase(c.groupId, c.pin)
-                    wifiDirectHelper.createHostGroup(ssid, pass, prefer5Ghz = true)
+                    val res = wifiDirectHelper.createHostGroup(
+                        ssid, pass, prefer5Ghz = (c.wifiBand == WifiBandPreference.PREFER_5GHZ)
+                    )
+                    if (res.success) activeIs2GhzBand = !res.is5Ghz
                 }
             }
             refreshAdvertising(lowPower = true, psmOverride = relayManager.l2capPsm)
@@ -1078,7 +1131,10 @@ class GroupSessionController(
                                 if (gen != sessionGen.get() || localRole != NodeRole.ORIGINAL_HOST) return@launch
                                 val ssid = GroupAuthProtocol.wifiDirectSsid(c.groupId)
                                 val pass = GroupAuthProtocol.wifiDirectPassphrase(c.groupId, c.pin)
-                                wifiDirectHelper.createHostGroup(ssid, pass, prefer5Ghz = true)
+                                val res = wifiDirectHelper.createHostGroup(
+                        ssid, pass, prefer5Ghz = (c.wifiBand == WifiBandPreference.PREFER_5GHZ)
+                    )
+                    if (res.success) activeIs2GhzBand = !res.is5Ghz
                             }
                         }
                         refreshAdvertising(lowPower = true, psmOverride = relayManager.l2capPsm)
@@ -1092,6 +1148,11 @@ class GroupSessionController(
                 if (members.remove(leftId) != null) {
                     emitSessionInfo()
                 }
+            }
+
+            GroupAuthProtocol.CTRL_MUSIC_STATE -> {
+                val active = GroupAuthProtocol.decodeMusicState(data) ?: return
+                callbacks.onRemoteMusicStateChanged(active)
             }
         }
     }
@@ -1179,7 +1240,8 @@ class GroupSessionController(
             epoch = epoch,
             bleL2capPsm = psmOverride,
             lowPower = lowPower,
-            connectionMode = c.connectionMode
+            connectionMode = c.connectionMode,
+            is2GhzBand = activeIs2GhzBand
         )
     }
 

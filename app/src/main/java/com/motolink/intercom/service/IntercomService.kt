@@ -1,5 +1,6 @@
 package com.motolink.intercom.service
 
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -17,6 +18,7 @@ import androidx.core.app.ServiceCompat
 import com.motolink.intercom.MainActivity
 import com.motolink.intercom.R
 import com.motolink.intercom.audio.BluetoothAudioRouter
+import com.motolink.intercom.audio.MusicShareManager
 import com.motolink.intercom.audio.NativeAudioBridge
 import com.motolink.intercom.model.ConnectionMode
 import com.motolink.intercom.model.ConnectionState
@@ -25,6 +27,7 @@ import com.motolink.intercom.model.GroupMember
 import com.motolink.intercom.model.IntercomUiState
 import com.motolink.intercom.model.NodeRole
 import com.motolink.intercom.model.RideMode
+import com.motolink.intercom.model.WifiBandPreference
 import com.motolink.intercom.network.GroupSessionController
 import com.motolink.intercom.util.BatteryOptimizationHelper
 import com.motolink.intercom.util.PermissionHelper
@@ -50,6 +53,7 @@ class IntercomService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private lateinit var audioRouter: BluetoothAudioRouter
+    private lateinit var musicShareManager: MusicShareManager
     private lateinit var sessionController: GroupSessionController
     private lateinit var notificationManager: NotificationManager
 
@@ -83,6 +87,26 @@ class IntercomService : Service() {
             }
             if (foregroundStarted) {
                 notificationManager.notify(NOTIFICATION_ID, buildNotification())
+            }
+        }
+
+        musicShareManager = MusicShareManager(this) {
+            serviceScope.launch(Dispatchers.Main.immediate) {
+                stopMusicShareInternal()
+            }
+        }
+
+        NativeAudioBridge.onNativeMusicReceivingChangedListener = { receiving ->
+            serviceScope.launch(Dispatchers.Main.immediate) {
+                _uiState.update { it.copy(isHostMusicActive = receiving) }
+            }
+        }
+
+        NativeAudioBridge.onNativeRemoteVoiceActiveListener = { active ->
+            serviceScope.launch(Dispatchers.Main.immediate) {
+                if (_uiState.value.isSharingMusic) {
+                    audioRouter.setHostMusicDucking(active)
+                }
             }
         }
 
@@ -163,6 +187,10 @@ class IntercomService : Service() {
                         stopSelfAfter = false
                     )
                 }
+
+                override fun onRemoteMusicStateChanged(active: Boolean) {
+                    _uiState.update { it.copy(isHostMusicActive = active) }
+                }
             }
         )
 
@@ -176,23 +204,27 @@ class IntercomService : Service() {
                 stopAudioOnly()
                 val rideMode = enumOrDefault(intent.getStringExtra(EXTRA_RIDE_MODE), RideMode.PILLION)
                 val connMode = enumOrDefault(intent.getStringExtra(EXTRA_CONN_MODE), ConnectionMode.WIFI_DIRECT)
+                val wifiBand = enumOrDefault(intent.getStringExtra(EXTRA_WIFI_BAND), WifiBandPreference.PREFER_5GHZ)
                 val name = intent.getStringExtra(EXTRA_CHANNEL_NAME).orEmpty().ifBlank { "MotoLink" }
                 _uiState.update {
                     it.copy(
                         rideMode = rideMode,
                         connectionMode = connMode,
+                        wifiBand = wifiBand,
                         riderName = name,
                         channelName = name,
                         entryPin = null,
                         discoveredChannels = emptyList(),
                         members = emptyList(),
                         isMuted = false,
+                        isSharingMusic = false,
+                        isHostMusicActive = false,
                         connectionState = ConnectionState.HOSTING,
                         statusMessage = "Creating channel \"$name\"…"
                     )
                 }
                 notificationManager.notify(NOTIFICATION_ID, buildNotification())
-                sessionController.startHost(rideMode, connMode, name, name)
+                sessionController.startHost(rideMode, connMode, wifiBand, name, name)
             }
 
             ACTION_START_DISCOVER -> {
@@ -258,6 +290,42 @@ class IntercomService : Service() {
                 }
             }
 
+            ACTION_START_MUSIC_SHARE -> {
+                if (!isEngineActive) return START_NOT_STICKY
+                val resultCode = intent.getIntExtra(EXTRA_PROJECTION_RESULT_CODE, Activity.RESULT_CANCELED)
+                @Suppress("DEPRECATION")
+                val data = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(EXTRA_PROJECTION_DATA, Intent::class.java)
+                } else {
+                    intent.getParcelableExtra(EXTRA_PROJECTION_DATA)
+                }
+                if (resultCode != Activity.RESULT_OK || data == null) return START_NOT_STICKY
+                if (!ensureForeground(includeMediaProjection = true)) return START_NOT_STICKY
+                if (musicShareManager.start(resultCode, data)) {
+                    _uiState.update { it.copy(isSharingMusic = true) }
+                    sessionController.broadcastMusicState(true)
+                    if (foregroundStarted) {
+                        notificationManager.notify(NOTIFICATION_ID, buildNotification())
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(statusMessage = "Music share unavailable on this device")
+                    }
+                }
+            }
+
+            ACTION_STOP_MUSIC_SHARE -> {
+                stopMusicShareInternal()
+            }
+
+            ACTION_TOGGLE_MUSIC_LISTEN -> {
+                val newEnabled = !_uiState.value.isMusicListenEnabled
+                _uiState.update { it.copy(isMusicListenEnabled = newEnabled) }
+                if (isEngineActive) {
+                    NativeAudioBridge.setMusicListenEnabled(newEnabled)
+                }
+            }
+
             ACTION_DISCONNECT -> {
                 stopSession(
                     newState = ConnectionState.IDLE,
@@ -277,6 +345,8 @@ class IntercomService : Service() {
 
     override fun onDestroy() {
         NativeAudioBridge.onNativeSessionReopenedListener = null
+        NativeAudioBridge.onNativeMusicReceivingChangedListener = null
+        NativeAudioBridge.onNativeRemoteVoiceActiveListener = null
         stopSession(
             newState = ConnectionState.IDLE,
             message = "Ready to ride",
@@ -339,6 +409,7 @@ class IntercomService : Service() {
 
             isEngineActive = true
             NativeAudioBridge.setMuted(_uiState.value.isMuted)
+            NativeAudioBridge.setMusicListenEnabled(_uiState.value.isMusicListenEnabled)
 
             // Now that native MeshRouter is open, flush all tracked UDP peers & relay links
             // and send the initial HELLO/ROSTER announcement.
@@ -388,6 +459,8 @@ class IntercomService : Service() {
                 peerIp = null,
                 isMuted = false,
                 isEncrypted = false,
+                isSharingMusic = false,
+                isHostMusicActive = false,
                 discoveredChannels = emptyList(),
                 members = emptyList(),
                 audioRoute = route,
@@ -411,8 +484,32 @@ class IntercomService : Service() {
         }
     }
 
+    private fun stopMusicShareInternal() {
+        if (::musicShareManager.isInitialized) {
+            musicShareManager.stop()
+        }
+        if (::audioRouter.isInitialized) {
+            audioRouter.setHostMusicDucking(false)
+        }
+        if (_uiState.value.isSharingMusic) {
+            _uiState.update { it.copy(isSharingMusic = false) }
+            if (::sessionController.isInitialized) {
+                sessionController.broadcastMusicState(false)
+            }
+            if (foregroundStarted) {
+                notificationManager.notify(NOTIFICATION_ID, buildNotification())
+            }
+        }
+    }
+
     private fun stopAudioOnly() {
         engineStartGen.incrementAndGet()
+        if (::musicShareManager.isInitialized) {
+            musicShareManager.stop()
+        }
+        if (::audioRouter.isInitialized) {
+            audioRouter.setHostMusicDucking(false)
+        }
         if (isEngineActive) {
             isEngineActive = false
             NativeAudioBridge.stopEngine()
@@ -422,7 +519,7 @@ class IntercomService : Service() {
         }
     }
 
-    private fun ensureForeground(): Boolean {
+    private fun ensureForeground(includeMediaProjection: Boolean = false): Boolean {
         if (!PermissionHelper.hasRecordAudio(this)) {
             _uiState.update {
                 it.copy(
@@ -443,6 +540,9 @@ class IntercomService : Service() {
                 PermissionHelper.hasBluetoothConnect(this)
             ) {
                 serviceType = serviceType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            }
+            if (includeMediaProjection && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                serviceType = serviceType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             }
 
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
@@ -488,9 +588,11 @@ class IntercomService : Service() {
     private fun refreshEnvironmentState() {
         val route = if (::audioRouter.isInitialized) audioRouter.detectCurrentRoute()
         else _uiState.value.audioRoute
+        val has5Ghz = if (::sessionController.isInitialized) sessionController.is5GhzSupported() else true
         _uiState.update {
             it.copy(
                 audioRoute = route,
+                is5GhzSupported = has5Ghz,
                 isBatteryOptimizationIgnored =
                     BatteryOptimizationHelper.isIgnoringBatteryOptimizations(this)
             )
@@ -584,17 +686,23 @@ class IntercomService : Service() {
         const val ACTION_JOIN_CHANNEL = "com.motolink.intercom.action.JOIN_CHANNEL"
         const val ACTION_TOGGLE_MUTE = "com.motolink.intercom.action.TOGGLE_MUTE"
         const val ACTION_SET_VOX = "com.motolink.intercom.action.SET_VOX"
+        const val ACTION_START_MUSIC_SHARE = "com.motolink.intercom.action.START_MUSIC_SHARE"
+        const val ACTION_STOP_MUSIC_SHARE = "com.motolink.intercom.action.STOP_MUSIC_SHARE"
+        const val ACTION_TOGGLE_MUSIC_LISTEN = "com.motolink.intercom.action.TOGGLE_MUSIC_LISTEN"
         const val ACTION_DISCONNECT = "com.motolink.intercom.action.DISCONNECT"
         const val ACTION_REFRESH_ROUTE = "com.motolink.intercom.action.REFRESH_ROUTE"
 
         const val EXTRA_RIDE_MODE = "extra_ride_mode"
         const val EXTRA_CONN_MODE = "extra_conn_mode"
+        const val EXTRA_WIFI_BAND = "extra_wifi_band"
         const val EXTRA_CHANNEL_NAME = "extra_channel_name"
         const val EXTRA_RIDER_NAME = "extra_rider_name"
         const val EXTRA_GROUP_ID = "extra_group_id"
         const val EXTRA_ADVERTISER_NODE_ID = "extra_advertiser_node_id"
         const val EXTRA_PIN = "extra_pin"
         const val EXTRA_VOX_LEVEL = "extra_vox_level"
+        const val EXTRA_PROJECTION_RESULT_CODE = "extra_projection_result_code"
+        const val EXTRA_PROJECTION_DATA = "extra_projection_data"
 
         private val _uiState = MutableStateFlow(IntercomUiState())
         val uiState: StateFlow<IntercomUiState> = _uiState.asStateFlow()
@@ -603,15 +711,26 @@ class IntercomService : Service() {
             context: Context,
             rideMode: RideMode,
             connectionMode: ConnectionMode,
+            wifiBand: WifiBandPreference,
             channelName: String
         ) {
             val intent = Intent(context, IntercomService::class.java).apply {
                 action = ACTION_HOST_RIDE
                 putExtra(EXTRA_RIDE_MODE, rideMode.name)
                 putExtra(EXTRA_CONN_MODE, connectionMode.name)
+                putExtra(EXTRA_WIFI_BAND, wifiBand.name)
                 putExtra(EXTRA_CHANNEL_NAME, channelName)
             }
             context.startForegroundService(intent)
+        }
+
+        fun startMusicShare(context: Context, resultCode: Int, data: Intent) {
+            val intent = Intent(context, IntercomService::class.java).apply {
+                action = ACTION_START_MUSIC_SHARE
+                putExtra(EXTRA_PROJECTION_RESULT_CODE, resultCode)
+                putExtra(EXTRA_PROJECTION_DATA, data)
+            }
+            context.startService(intent)
         }
 
         fun startDiscover(

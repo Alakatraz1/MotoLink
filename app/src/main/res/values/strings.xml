@@ -4,8 +4,14 @@
     <string name="battery_tip" formatted="false">Tip: Turn on Airplane Mode + Wi-Fi/BT to save 40% battery.</string>
     <string name="ride_mode_pillion">PILLION (1-on-1)</string>
     <string name="ride_mode_group">GROUP RIDE (Mesh)</string>
-    <string name="mode_wifi_direct">Wi-Fi Direct (5 GHz)</string>
+    <string name="mode_wifi_direct">Wi-Fi Direct</string>
     <string name="mode_hotspot_lan">Hotspot LAN</string>
+    <string name="band_5ghz">5 GHz (Best)</string>
+    <string name="band_2ghz">2.4 GHz (Older Phones)</string>
+    <string name="btn_share_music">SHARE MUSIC</string>
+    <string name="btn_stop_music">STOP MUSIC SHARE</string>
+    <string name="btn_music_listen_on">MUSIC: ON (AUTO-DUCK)</string>
+    <string name="btn_music_listen_off">MUSIC: OFF (VOICE ONLY)</string>
     <string name="rider_name_label">Your Name / Channel</string>
     <string name="rider_name_hint">e.g. Sumit • Ducati</string>
     <string name="btn_host_ride">HOST RIDE</string>

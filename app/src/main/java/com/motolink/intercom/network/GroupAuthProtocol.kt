@@ -37,9 +37,11 @@ object GroupAuthProtocol {
     const val CTRL_HOST_RECLAIM: Byte = 0x04
     const val CTRL_HOST_HANDOVER: Byte = 0x05
     const val CTRL_LEAVE: Byte = 0x06
+    const val CTRL_MUSIC_STATE: Byte = 0x07
 
     const val FLAG_REJOIN: Byte = 0x01
     const val FLAG_HOTSPOT_LAN: Int = 0x08
+    const val FLAG_BAND_2GHZ: Int = 0x10
     const val MAX_NAME_BYTES = 16
 
     fun sanitizeName(raw: String, fallback: String = "Rider"): String {
@@ -307,7 +309,8 @@ object GroupAuthProtocol {
         val memberCount: Int,
         val epoch: Int,
         val bleL2capPsm: Int,
-        val channelName: String
+        val channelName: String,
+        val is2GhzBand: Boolean = false
     )
 
     fun encodeLanBeacon(beacon: LanBeacon): ByteArray {
@@ -316,7 +319,7 @@ object GroupAuthProtocol {
             write(TYPE_LAN_BEACON.toInt())
             write(PROTOCOL_VERSION)
             writeIntBE(this, beacon.groupId)
-            write(packFlags(beacon.rideMode, beacon.role))
+            write(packFlags(beacon.rideMode, beacon.role, is2GhzBand = beacon.is2GhzBand))
             writeShortBE(this, beacon.nodeId)
             write(beacon.hopCount.coerceIn(0, 255))
             write(beacon.memberCount.coerceIn(0, 255))
@@ -352,11 +355,17 @@ object GroupAuthProtocol {
             memberCount = memberCount,
             epoch = epoch,
             bleL2capPsm = psm,
-            channelName = sanitizeName(String(nameBytes, Charsets.UTF_8), "MotoLink")
+            channelName = sanitizeName(String(nameBytes, Charsets.UTF_8), "MotoLink"),
+            is2GhzBand = is2GhzBandFlag(flags)
         )
     }
 
-    fun packFlags(rideMode: RideMode, role: NodeRole, isHotspotLan: Boolean = false): Int {
+    fun packFlags(
+        rideMode: RideMode,
+        role: NodeRole,
+        isHotspotLan: Boolean = false,
+        is2GhzBand: Boolean = false
+    ): Int {
         val modeBit = if (rideMode == RideMode.GROUP) 0x01 else 0x00
         val roleBits = when (role) {
             NodeRole.ORIGINAL_HOST -> 1
@@ -365,10 +374,13 @@ object GroupAuthProtocol {
             NodeRole.NONE -> 0
         } shl 1
         val lanBit = if (isHotspotLan) FLAG_HOTSPOT_LAN else 0
-        return modeBit or roleBits or lanBit
+        val bandBit = if (is2GhzBand) FLAG_BAND_2GHZ else 0
+        return modeBit or roleBits or lanBit or bandBit
     }
 
     fun isHotspotLanFlag(flags: Int): Boolean = (flags and FLAG_HOTSPOT_LAN) != 0
+
+    fun is2GhzBandFlag(flags: Int): Boolean = (flags and FLAG_BAND_2GHZ) != 0
 
     fun unpackFlags(flags: Int): Pair<RideMode, NodeRole> {
         val mode = if ((flags and 0x01) != 0) RideMode.GROUP else RideMode.PILLION
@@ -486,6 +498,14 @@ object GroupAuthProtocol {
         val buf = ByteBuffer.wrap(data).order(ByteOrder.BIG_ENDIAN)
         buf.position(1)
         return buf.short.toInt() and 0xFFFF
+    }
+
+    fun encodeMusicState(active: Boolean): ByteArray =
+        byteArrayOf(CTRL_MUSIC_STATE, if (active) 1 else 0)
+
+    fun decodeMusicState(data: ByteArray): Boolean? {
+        if (data.size < 2 || data[0] != CTRL_MUSIC_STATE) return null
+        return data[1].toInt() != 0
     }
 
     /**

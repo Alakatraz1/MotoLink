@@ -10,6 +10,7 @@ inline constexpr int kChannels = 1;
 inline constexpr int kFrameMs = 60;
 inline constexpr size_t kFrameSamples = (kSampleRate * kFrameMs) / 1000;  // 960
 inline constexpr int kOpusBitrate = 16000;
+inline constexpr int kMusicOpusBitrate = 24000;
 inline constexpr size_t kMaxOpusBytes = 512;
 
 inline constexpr uint8_t kPacketAudio = 0x01;
@@ -21,6 +22,7 @@ inline constexpr uint8_t kPacketKeepaliveEncrypted = 0x12;
 inline constexpr uint8_t kPacketMeshAudio = 0x21;
 inline constexpr uint8_t kPacketMeshKeepalive = 0x22;
 inline constexpr uint8_t kPacketMeshControl = 0x23;
+inline constexpr uint8_t kPacketMeshMusic = 0x24;
 
 inline constexpr size_t kMaxMeshPeers = 16;
 inline constexpr size_t kMaxUdpPeers = 8;
@@ -138,6 +140,23 @@ inline size_t encodeMeshAudioHeader(uint8_t* dst,
     return kMeshAudioHeaderBytes;
 }
 
+inline size_t encodeMeshMusicHeader(uint8_t* dst,
+                                    uint16_t originNodeId,
+                                    uint16_t seq,
+                                    uint32_t timestamp,
+                                    uint8_t ttl,
+                                    uint8_t hopCount,
+                                    uint32_t counter) {
+    dst[0] = kPacketMeshMusic;
+    writeU16BE(dst + 1, originNodeId);
+    writeU16BE(dst + 3, seq);
+    writeU32BE(dst + 5, timestamp);
+    dst[kMeshAudioTtlOffset] = ttl;
+    dst[kMeshAudioHopOffset] = hopCount;
+    writeU32BE(dst + kMeshAudioCounterOffset, counter);
+    return kMeshAudioHeaderBytes;
+}
+
 inline size_t encodeMeshShortHeader(uint8_t* dst,
                                     uint8_t type,
                                     uint16_t originNodeId,
@@ -190,7 +209,7 @@ inline bool readMeshHeader(const uint8_t* src, size_t len, MeshHeaderView* out) 
         return false;
     }
     const uint8_t type = src[0];
-    if (type == kPacketMeshAudio) {
+    if (type == kPacketMeshAudio || type == kPacketMeshMusic) {
         if (len < kMeshAudioHeaderBytes) {
             return false;
         }

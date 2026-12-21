@@ -159,6 +159,43 @@
                     android:textStyle="bold" />
             </LinearLayout>
 
+            <!-- Wi-Fi Direct Band Toggle: 5 GHz vs 2.4 GHz Compatibility for Older Phones -->
+            <LinearLayout
+                android:id="@+id/rowWifiBand"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="14dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnBand5Ghz"
+                    android:layout_width="0dp"
+                    android:layout_height="40dp"
+                    android:layout_marginEnd="5dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_toggle_selected"
+                    android:stateListAnimator="@null"
+                    android:text="@string/band_5ghz"
+                    android:textAllCaps="false"
+                    android:textColor="@color/text_primary"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnBand2Ghz"
+                    android:layout_width="0dp"
+                    android:layout_height="40dp"
+                    android:layout_marginStart="5dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_toggle_unselected"
+                    android:stateListAnimator="@null"
+                    android:text="@string/band_2ghz"
+                    android:textAllCaps="false"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
             <!-- Rider / Channel Name -->
             <LinearLayout
                 android:layout_width="match_parent"
@@ -416,21 +453,43 @@
         <Button
             android:id="@+id/btnMuteMic"
             android:layout_width="match_parent"
-            android:layout_height="112dp"
+            android:layout_height="88dp"
             android:background="@drawable/bg_btn_green"
             android:stateListAnimator="@null"
             android:text="@string/btn_mute_mic"
             android:textColor="@color/text_primary"
-            android:textSize="24sp"
+            android:textSize="22sp"
             android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btnMusicAction"
+            android:layout_width="match_parent"
+            android:layout_height="60dp"
+            android:layout_marginTop="12dp"
+            android:background="@drawable/bg_btn_blue"
+            android:stateListAnimator="@null"
+            android:text="@string/btn_share_music"
+            android:textColor="@color/text_primary"
+            android:textSize="15sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvMusicStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Music auto-ducks when anyone speaks"
+            android:textAlignment="center"
+            android:textColor="@color/text_secondary"
+            android:textSize="12sp" />
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="18dp"
+            android:layout_marginTop="14dp"
             android:background="@drawable/bg_card_dark"
             android:orientation="vertical"
-            android:padding="16dp">
+            android:padding="14dp">
 
             <TextView
                 android:id="@+id/tvVoxLabel"
@@ -444,8 +503,8 @@
             <SeekBar
                 android:id="@+id/seekVox"
                 android:layout_width="match_parent"
-                android:layout_height="46dp"
-                android:layout_marginTop="6dp"
+                android:layout_height="44dp"
+                android:layout_marginTop="4dp"
                 android:max="9"
                 android:progress="4"
                 android:progressTint="@color/accent_green"
@@ -476,13 +535,13 @@
         <Button
             android:id="@+id/btnDisconnect"
             android:layout_width="match_parent"
-            android:layout_height="88dp"
-            android:layout_marginTop="18dp"
+            android:layout_height="76dp"
+            android:layout_marginTop="14dp"
             android:background="@drawable/bg_btn_red"
             android:stateListAnimator="@null"
             android:text="@string/btn_disconnect"
             android:textColor="@color/text_primary"
-            android:textSize="22sp"
+            android:textSize="20sp"
             android:textStyle="bold" />
     </LinearLayout>
 

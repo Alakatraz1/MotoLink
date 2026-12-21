@@ -44,6 +44,14 @@ public:
                             uint8_t* outBuf,
                             size_t maxOut) noexcept;
 
+    size_t encryptMeshMusic(uint16_t seq,
+                            uint32_t timestamp,
+                            uint8_t ttl,
+                            const uint8_t* opus,
+                            size_t opusLen,
+                            uint8_t* outBuf,
+                            size_t maxOut) noexcept;
+
     size_t encryptMeshKeepalive(uint16_t seq,
                                 uint8_t ttl,
                                 uint8_t* outBuf,
